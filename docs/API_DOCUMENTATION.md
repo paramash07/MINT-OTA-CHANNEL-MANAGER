@@ -82,6 +82,22 @@
 | `POST` | `/properties/:propertyId/ota-connections/:connId/full-sync` | Trigger manual full inventory & rate push |
 | `GET` | `/properties/:propertyId/sync-logs` | Query outbound/inbound sync logs with filters |
 
+### Phase 8B Channel Account APIs
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/properties/:propertyId/ota/providers` | List active provider catalog entries |
+| `GET` | `/properties/:propertyId/ota/accounts` | List tenant/property OTA channel accounts |
+| `POST` | `/properties/:propertyId/ota/accounts` | Create an account and optionally save AES-256-GCM encrypted credentials |
+| `GET` | `/properties/:propertyId/ota/accounts/:accountId` | View non-sensitive account status and property mapping |
+| `PATCH` | `/properties/:propertyId/ota/accounts/:accountId` | Update external property mapping settings |
+| `PUT` | `/properties/:propertyId/ota/accounts/:accountId/credentials` | Replace credentials using the active encryption key |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/credentials/rotate` | Decrypt and re-encrypt existing credentials with the active key version |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/active` | Set account active state |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/activate` | Activate an account with stored credentials |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/deactivate` | Disable an account |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/disconnect` | Revoke credentials and disconnect an account |
+
 ---
 
 ## 6. Reservations *(Read/Create/Modify/Cancel Implemented in Phase 7C–7D; Frontend UI Pending)*

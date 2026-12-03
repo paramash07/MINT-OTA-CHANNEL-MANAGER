@@ -13,7 +13,7 @@ export interface AuditLogInput {
 }
 
 const SENSITIVE_KEY_PATTERN =
-  /(password|token|secret|hash|key|authorization|cookie|guestname|guestemail|guestphone|email|phone)/i;
+  /(password|token|secret|hash|key|credential|nonce|tag|authorization|cookie|guestname|guestemail|guestphone|email|phone)/i;
 
 @Injectable()
 export class AuditService {

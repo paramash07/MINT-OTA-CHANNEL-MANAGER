@@ -52,7 +52,8 @@ Every tenant-scoped table includes `tenantId` (UUID) and appropriate composite i
   - Unique index: `code`.
 - **`ota_channel_accounts`**: `id` (PK), `tenantId` (FK), `propertyId` (FK), `providerId` (FK), `status` (`DISCONNECTED | CONNECTING | CONNECTED | ERROR | DISABLED`), `lastHealthCheckAt`, `lastSuccessfulSyncAt`, `lastErrorCode`, timestamps.
   - Tenant-owned account for one provider and property.
-  - No plaintext or encrypted credential fields exist in Phase 8A; credential storage belongs to Phase 8B.
+  - Phase 8B fields: `encryptedCredentials` (ciphertext only), `credentialNonce`, `credentialAuthTag`, `credentialKeyVersion`, `credentialsUpdatedAt`, `credentialsRevokedAt`.
+  - Credentials are complete only when ciphertext, nonce, authentication tag and key version are all present.
   - Unique index: `(tenantId, propertyId, providerId)`.
   - Composite unique: `(tenantId, id)` supports tenant-safe relations.
 - **`ota_property_mappings`**: `id` (PK), `tenantId`, `accountId` (FK), `propertyId` (FK), `externalPropertyId`, `externalPropertyName`, `status` (`ACTIVE | INACTIVE | INVALID`), timestamps.

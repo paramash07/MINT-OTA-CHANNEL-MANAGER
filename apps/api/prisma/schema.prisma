@@ -634,6 +634,12 @@ model OtaChannelAccount {
   propertyId           String                  @db.Uuid
   providerId           String                  @db.Uuid
   status               OtaChannelAccountStatus @default(DISCONNECTED)
+  encryptedCredentials String?                 @db.Text
+  credentialNonce      String?                 @db.VarChar(32)
+  credentialAuthTag    String?                 @db.VarChar(32)
+  credentialKeyVersion Int?
+  credentialsUpdatedAt DateTime?               @db.Timestamptz(6)
+  credentialsRevokedAt DateTime?               @db.Timestamptz(6)
   lastHealthCheckAt    DateTime?               @db.Timestamptz(6)
   lastSuccessfulSyncAt DateTime?               @db.Timestamptz(6)
   lastErrorCode        String?                 @db.VarChar(100)

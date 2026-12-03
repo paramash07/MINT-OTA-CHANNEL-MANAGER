@@ -143,3 +143,18 @@ Separate responsibilities will remain:
 
 The following remain outside Phase 8A: real provider implementations, HTTP adapter clients, queue workers, scheduler, webhook endpoints, credential encryption/decryption and synchronization UI.
 
+## 9. Phase 8B Secure Account Foundation (Implemented)
+
+Phase 8B adds encrypted credential storage and tenant-scoped channel-account APIs. It does not add provider adapter network calls, BullMQ workers or webhook receivers.
+
+- `OtaChannelAccount` now stores AES-256-GCM ciphertext, nonce, authentication tag and key version only.
+- `CredentialEncryptionService` uses Node.js `crypto`, random 12-byte IVs and authenticated associated data tied to tenant, account and key version.
+- `ENCRYPTION_MASTER_KEY` must be a canonical base64 encoding of exactly 32 bytes.
+- `ENCRYPTION_KEY_VERSION` defaults to key version 1; `ENCRYPTION_PREVIOUS_KEYS_JSON` supplies optional older versions for decryption and rotation.
+- Credential update replaces credentials. Credential rotation decrypts an existing envelope with the configured keyring and re-encrypts it with the active key version.
+- Disconnect clears ciphertext/nonce/tag/key version and records a revocation timestamp.
+- Account APIs derive tenant/property identity from authenticated context and enforce property access.
+- Owner, hotel admin and property manager roles may manage accounts. Staff and viewers have read access only.
+- API responses never include ciphertext, nonce, authentication tag or key-version secret metadata.
+- Audit logs record account lifecycle operations but omit credential values and encrypted blobs.
+

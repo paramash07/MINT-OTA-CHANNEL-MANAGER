@@ -22,6 +22,8 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     Permission.SUBSCRIPTION_READ,
     Permission.SUBSCRIPTION_WRITE,
     Permission.AUDIT_READ,
+    Permission.OTA_ACCOUNTS_READ,
+    Permission.OTA_ACCOUNTS_WRITE,
   ],
   [UserRole.HOTEL_ADMIN]: [
     Permission.USERS_READ,
@@ -39,6 +41,8 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     Permission.SUBSCRIPTION_READ,
     Permission.SUBSCRIPTION_WRITE,
     Permission.AUDIT_READ,
+    Permission.OTA_ACCOUNTS_READ,
+    Permission.OTA_ACCOUNTS_WRITE,
   ],
   [UserRole.PROPERTY_MANAGER]: [
     Permission.USERS_READ,
@@ -53,6 +57,8 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     Permission.RESERVATIONS_READ,
     Permission.RESERVATIONS_WRITE,
     Permission.SUBSCRIPTION_READ,
+    Permission.OTA_ACCOUNTS_READ,
+    Permission.OTA_ACCOUNTS_WRITE,
   ],
   [UserRole.REVENUE_MANAGER]: [
     Permission.PROPERTIES_READ,
@@ -62,6 +68,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     Permission.RATES_WRITE,
     Permission.RESERVATIONS_READ,
     Permission.RESERVATIONS_WRITE,
+    Permission.OTA_ACCOUNTS_READ,
   ],
   [UserRole.STAFF]: [
     Permission.PROPERTIES_READ,
@@ -70,6 +77,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     Permission.RATES_READ,
     Permission.RESERVATIONS_READ,
     Permission.RESERVATIONS_WRITE,
+    Permission.OTA_ACCOUNTS_READ,
   ],
   [UserRole.VIEWER]: [
     Permission.PROPERTIES_READ,
@@ -77,6 +85,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     Permission.INVENTORY_READ,
     Permission.RATES_READ,
     Permission.RESERVATIONS_READ,
+    Permission.OTA_ACCOUNTS_READ,
   ],
 };
 

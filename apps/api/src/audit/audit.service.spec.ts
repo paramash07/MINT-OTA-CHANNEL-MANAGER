@@ -40,5 +40,34 @@ describe('AuditService PII & Secret Redaction', () => {
     expect(saved.nested.apiKey).toBe('[REDACTED]');
     expect(saved.nested.nights).toBe(3);
   });
+
+  it('redacts OTA credential fields even if accidentally supplied', async () => {
+    const createMock = jest.fn().mockResolvedValue({});
+    const service = new AuditService({
+      auditLog: { create: createMock },
+    } as never);
+
+    await service.record({
+      tenantId: 'tenant-1',
+      actorUserId: 'user-1',
+      action: 'OTA_CREDENTIALS_UPDATED',
+      resourceType: 'OtaChannelAccount',
+      resourceId: 'account-1',
+      metadata: {
+        providerCode: 'BOOKING_COM',
+        apiKey: 'never-persist',
+        encryptedCredentials: 'never-persist',
+        accessToken: 'never-persist',
+        keyVersion: 2,
+      },
+    });
+
+    const saved = createMock.mock.calls[0][0].data.metadataJson;
+    expect(saved.providerCode).toBe('BOOKING_COM');
+    expect(saved.apiKey).toBe('[REDACTED]');
+    expect(saved.encryptedCredentials).toBe('[REDACTED]');
+    expect(saved.accessToken).toBe('[REDACTED]');
+    expect(saved.keyVersion).toBe('[REDACTED]');
+  });
 });
 

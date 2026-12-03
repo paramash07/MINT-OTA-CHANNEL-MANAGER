@@ -19,6 +19,7 @@
     "format": "prettier --write \"apps/**/*.{ts,tsx,js,json,css}\" \"packages/**/*.{ts,tsx,js,json}\"",
     "db:generate": "pnpm --filter @mint/api run db:generate",
     "db:migrate": "pnpm --filter @mint/api run db:migrate",
+    "db:migrate:deploy": "node scripts/prisma-cli.mjs migrate deploy",
     "db:studio": "pnpm --filter @mint/api run db:studio"
   },
   "devDependencies": {

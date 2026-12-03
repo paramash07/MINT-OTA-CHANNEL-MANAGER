@@ -29,7 +29,8 @@
 ## 3. Credential & Secret Management
 
 - **Zero Frontend Exposure**: OTA API keys, client secrets, and webhook secrets are NEVER returned in API responses to `apps/web` (only masked indicators like `****1234` and connection status).
-- **Encryption at Rest**: `ota_connections.encryptedCredentials` uses AES-256-GCM with a per-record IV and an external `ENCRYPTION_MASTER_KEY` (supports key rotation via `encryptionKeyVersion`).
+- **Encryption at Rest (Phase 8B)**: OTA account credentials use AES-256-GCM with a cryptographically random 12-byte nonce, a 16-byte authentication tag and a stored key version. `ENCRYPTION_MASTER_KEY` supplies the active 32-byte base64 key. `ENCRYPTION_KEY_VERSION` identifies the active key version and `ENCRYPTION_PREVIOUS_KEYS_JSON` supplies optional older key versions for decryption and rotation. Application startup rejects missing or malformed keys, weak placeholders and invalid keyring entries.
+- **No Secret Responses**: OTA account APIs return provider, status, property mapping and credential-configured/updated timestamps only. Ciphertext, nonce, authentication tag and plaintext credentials are never returned or logged.
 - **Environment Hygiene**: `.env` is gitignored; `.env.example` contains only safe placeholders.
 
 ---

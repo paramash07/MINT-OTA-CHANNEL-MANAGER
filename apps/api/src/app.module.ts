@@ -9,6 +9,7 @@ import { RolesGuard } from './auth/guards/roles.guard';
 import { validateEnv } from './config/env.validation';
 import { HealthModule } from './health/health.module';
 import { InventoryModule } from './inventory/inventory.module';
+import { OtaModule } from './ota/ota.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { PropertiesModule } from './properties/properties.module';
 import { RatesModule } from './rates/rates.module';
@@ -32,6 +33,7 @@ import { UsersModule } from './users/users.module';
     InventoryModule,
     RatesModule,
     ReservationsModule,
+    OtaModule,
     AdminModule,
     HealthModule,
   ],

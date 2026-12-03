@@ -27,6 +27,8 @@ export enum Permission {
   SUBSCRIPTION_READ = 'subscription:read',
   SUBSCRIPTION_WRITE = 'subscription:write',
   AUDIT_READ = 'audit:read',
+  OTA_ACCOUNTS_READ = 'ota_accounts:read',
+  OTA_ACCOUNTS_WRITE = 'ota_accounts:write',
 }
 
 export enum TenantStatus {

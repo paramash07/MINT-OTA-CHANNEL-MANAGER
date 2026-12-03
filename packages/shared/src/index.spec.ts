@@ -69,5 +69,20 @@ describe('@mint/shared contracts', () => {
       false,
     );
   });
+
+  it('restricts OTA account writes to management roles', () => {
+    expect(
+      hasAllPermissions(UserRole.TENANT_OWNER, [Permission.OTA_ACCOUNTS_WRITE]),
+    ).toBe(true);
+    expect(
+      hasAllPermissions(UserRole.PROPERTY_MANAGER, [Permission.OTA_ACCOUNTS_WRITE]),
+    ).toBe(true);
+    expect(
+      hasAllPermissions(UserRole.STAFF, [Permission.OTA_ACCOUNTS_WRITE]),
+    ).toBe(false);
+    expect(
+      hasAllPermissions(UserRole.VIEWER, [Permission.OTA_ACCOUNTS_READ]),
+    ).toBe(true);
+  });
 });
 
