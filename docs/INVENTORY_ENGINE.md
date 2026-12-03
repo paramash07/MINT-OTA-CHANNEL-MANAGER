@@ -6,30 +6,47 @@ The Centralized Inventory Engine is the single source of truth for room availabi
 
 ---
 
-## 2. Core Data Model (`inventory_days`)
+## 2. Core Data Model (`inventory_days`) *(Implemented in Phase 5)*
 
-For every `(tenantId, propertyId, roomTypeId, date)`:
-- `totalAllotment`: Sellable physical rooms allocated for distribution (defaults to `RoomType.totalPhysicalRooms`).
-- `bookedCount`: Active confirmed rooms booked for that date.
-- `availableCount`: Derived/stored invariant `Math.max(0, totalAllotment - bookedCount)` (if `stopSell == true`, effective availability pushed to OTAs is `0`).
-- `stopSell`: Boolean override that closes availability on OTAs without losing `totalAllotment` or `bookedCount`.
-- `version`: Integer for optimistic concurrency control.
+For every `(tenantId, propertyId, roomTypeId, inventoryDate)`:
+- **Physical room count** (`RoomType.totalPhysicalRooms`): The physical capacity of the room category.
+- **Total rooms** (`totalRooms`): Sellable allotment configured for that date (defaults to `RoomType.totalPhysicalRooms`).
+- **Blocked rooms** (`blockedRooms`): Rooms held/blocked manually (e.g., maintenance or owner hold).
+- **Reserved rooms** (`reservedRooms`): Rooms allocated to confirmed reservations (`0` in Phase 5; reserved for Phase 7).
+- **Available rooms** (`availableRooms`): Strictly enforced invariant `totalRooms - blockedRooms - reservedRooms` (`>= 0` and `<= totalRooms`).
+- `stopSell`, `minimumStay`, `maximumStay`, and `version` (optimistic counter).
+
+PostgreSQL `CHECK` constraints (`chk_inventory_non_negative`, `chk_inventory_available_le_total`, `chk_inventory_balance`, `chk_inventory_stay_bounds`) enforce these invariants at the database layer.
 
 ---
 
-## 3. Transactional Integrity & Concurrency Control
+## 3. Transactional Integrity, Idempotency & Concurrency Control
 
-All inventory mutations execute inside a PostgreSQL transaction (`prisma.$transaction`):
+All inventory mutations execute inside `prisma.$transaction`:
+1. Missing `inventory_days` rows are initialized with `INSERT ... ON CONFLICT DO NOTHING`.
+2. Target rows are locked deterministically in ascending `inventoryDate` order using `SELECT ... FOR UPDATE`.
+3. `InventoryIdempotencyKey` (`inventory_idempotency_keys`) deduplicates retryable requests carrying an `idempotency-key` header.
+4. **Cross-OTA Last-Room Oversell Risk**: Local PostgreSQL `FOR UPDATE` locking prevents lost updates and over-allocation inside MINT, but it **cannot by itself prevent overselling across independent external OTA platforms** when two OTAs accept a last-room booking simultaneously before availability updates propagate. Cross-channel sync fan-out (Phase 8) and overbooking alerts (Phase 7) mitigate this window.
 
-1. **Reservation Deduction**:
-   - Acquires row-level lock (`SELECT ... FOR UPDATE`) on `inventory_days` rows for `[checkInDate, checkOutDate)` ordered deterministically by `(roomTypeId, date)` to prevent deadlocks.
-   - Increments `bookedCount += quantity` and recalculates `availableCount = Math.max(0, totalAllotment - bookedCount)`.
-   - If `bookedCount > totalAllotment` (overbooking edge case from near-simultaneous OTA bookings), the transaction still records the reservation, clamps `availableCount` to `0`, flags an **Overbooking Alert Notification**, and immediately pushes `0` availability to all OTAs.
-2. **Cancellation Restoration**:
-   - Locks `inventory_days` rows, decrements `bookedCount = Math.max(0, bookedCount - quantity)`, recalculates `availableCount`, and triggers outbound OTA sync.
-3. **Manual Bulk Update**:
-   - Validates `totalAllotment >= 0` and `totalAllotment <= RoomType.totalPhysicalRooms` (unless explicitly permitted).
-   - Updates `totalAllotment` / `stopSell`, recalculates `availableCount`, and enqueues `ota-inventory-sync`.
+---
+
+## 4. Transaction-Participating Reservation Allocation & Release *(Implemented in Phase 7B)*
+
+`InventoryService` exports two caller-transaction methods for `ReservationsService`:
+- `allocateInventoryInTx(tx: Prisma.TransactionClient, allocations: InventoryStayAllocation[]): Promise<void>`
+- `releaseInventoryInTx(tx: Prisma.TransactionClient, allocations: InventoryStayAllocation[]): Promise<void>`
+
+**Stay-Date Semantics**: `checkInDate` inclusive, `checkOutDate` exclusive (`[checkInDate, checkOutDate)`).
+
+**Deterministic Deadlock-Free Locking**:
+1. Expand all requested stays into `(tenantId, propertyId, roomTypeId, inventoryDate)` pairs.
+2. Deduplicate and aggregate matching `(roomTypeId, inventoryDate)` quantities.
+3. Sort all pairs by `roomTypeId ASC, inventoryDate ASC`.
+4. Verify `RoomType` ownership and initialize missing dates via `INSERT ... ON CONFLICT DO NOTHING`.
+5. Lock all required rows in one parameterized `SELECT ... FOR UPDATE` query ordered by `"roomTypeId" ASC, "inventoryDate" ASC`.
+6. Validate all rows (`availableRooms >= quantity` for allocate; `reservedRooms >= quantity` and `availableRooms + quantity <= totalRooms - blockedRooms` for release) before mutating any row.
+
+**Idempotency Finding**: `InventoryService.executeWithIdempotency` currently performs `findUnique` then `create` inside `ReadCommitted`, which can raise `P2002` under simultaneous identical `idempotency-key` requests. Phase 7C reservation operations should claim the idempotency/event key first (or catch `P2002` and replay/reject cleanly).
 
 ---
 

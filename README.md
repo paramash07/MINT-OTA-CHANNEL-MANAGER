@@ -69,5 +69,24 @@ All project specifications live in [`docs/`](./docs/):
 
 ## Getting Started
 
-Full application implementation is pending architectural sign-off. Refer to [DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) and [DEPLOYMENT_GUIDE.md](./docs/DEPLOYMENT_GUIDE.md) for upcoming setup steps.
+1. Copy `.env.example` to `.env` and configure local values.
+2. Install dependencies:
+   ```bash
+   pnpm install
+   ```
+3. Start PostgreSQL 16 and Redis 7 (requires Docker Desktop):
+   ```bash
+   docker compose up -d postgres redis
+   ```
+4. Generate Prisma Client and run initial migrations:
+   ```bash
+   pnpm run db:generate
+   pnpm run db:migrate
+   ```
+5. Start development servers (`web` on `:3000`, `api` on `:4000`, Swagger on `/api/docs`):
+   ```bash
+   pnpm run dev
+   ```
+
+Refer to [DEVELOPMENT_ROADMAP.md](./docs/DEVELOPMENT_ROADMAP.md) and [DEPLOYMENT_GUIDE.md](./docs/DEPLOYMENT_GUIDE.md) for full details.
 

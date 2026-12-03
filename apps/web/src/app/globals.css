@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 210 20% 98%;
+    --foreground: 162 40% 10%;
+    --card: 0 0% 100%;
+    --card-foreground: 162 40% 10%;
+    --primary: 160 61% 15%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 150 20% 94%;
+    --secondary-foreground: 160 61% 15%;
+    --muted: 210 16% 93%;
+    --muted-foreground: 215 16% 42%;
+    --accent: 145 55% 92%;
+    --accent-foreground: 160 61% 15%;
+    --border: 214 20% 88%;
+    --input: 214 20% 88%;
+    --ring: 160 61% 15%;
+    --radius: 0.5rem;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+  }
+}
+

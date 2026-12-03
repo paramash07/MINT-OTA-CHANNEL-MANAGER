@@ -1,8 +1,8 @@
 # MINT – Implementation Status Tracker
 
-**Last Updated**: 2026-12-02  
-**Current Phase**: Phase 1 – Architecture & Planning (Completed)  
-**Next Milestone**: Phase 2 – Project Foundation (Awaiting User Approval)
+**Last Updated**: 2026-12-03  
+**Current Phase**: Phase 7E – Reservation Management Frontend (Completed)  
+**Next Milestone**: Phase 8 – OTA Integration Framework
 
 ---
 
@@ -21,12 +21,12 @@
 | # | Roadmap Phase | Status | Notes |
 | :--- | :--- | :--- | :--- |
 | 1 | Architecture and planning | Completed | Structure and 15+ docs created |
-| 2 | Project foundation | Pending | Monorepo init, Next.js, NestJS, Prisma, Tailwind/shadcn |
-| 3 | Authentication and multi-tenancy | Pending | JWT, RBAC, Tenant isolation guards, Master Admin |
-| 4 | Hotel and property management | Pending | Hotel registration, properties, subscriptions |
-| 5 | Room and inventory management | Pending | Room types, centralized inventory calendar, locks |
-| 6 | Rate management | Pending | Rate plans, base/derived rates, restrictions |
-| 7 | Reservation engine | Pending | Idempotent ingestion, inventory deduction, cancellations |
+| 2 | Project foundation | Completed | Monorepo, Next.js, NestJS, Swagger, PostgreSQL 16, Redis 7, initial migration applied, Jest standardized |
+| 3 | Authentication and multi-tenancy | Completed | Argon2id (`hash-wasm`), JWT + HTTP-only refresh rotation with reuse detection, RBAC (`JwtAuthGuard`, `RolesGuard`, `TenantContextGuard`), Master Admin bootstrap, `AuditLog`, login/register UI, 9/9 E2E security tests passing |
+| 4 | Hotel and property management | Completed | Hotel onboarding with 14-day Starter trial, multi-property CRUD with pagination/filtering, room type CRUD with duplicate-code & occupancy validation, provider-independent `SubscriptionPlan` & `TenantSubscription`, frontend pages, 13/13 E2E tests passing |
+| 5 | Room and inventory management | Completed | Migration `20261203071733_add_inventory_engine` (`InventoryDay`, `InventoryIdempotencyKey`, 4 PostgreSQL `CHECK` constraints); `SELECT ... FOR UPDATE` row locking; daily/bulk/adjust/block/stop-sell/history endpoints; `/inventory` calendar UI; 18/18 API E2E + 12/12 unit tests passing |
+| 6 | Rate management | Completed | Migration `20261203073116_add_rate_management` (`RatePlan`, `RateDay`, `RateAuditLog`, `RateIdempotencyKey`, 4 PostgreSQL `CHECK` constraints); `FOR UPDATE` + `expectedVersion` optimistic concurrency; `/rates` calendar UI; unit & E2E tests passing |
+| 7 | Reservation engine | Completed (Phase 7A–7E Complete) | **7A**: Schema + RBAC + PII redaction. **7B**: `allocateInventoryInTx`, `releaseInventoryInTx`, `applyReservationNetDeltaInTx`. **7C**: `POST /reservations` (`DIRECT`), decimal pricing, claim-first idempotency. **7D**: `GET` list/detail/history, `PATCH` modify (net-delta inventory + preserved snapshot pricing + `expectedVersion`), `POST .../cancel` (inventory release + double-cancel guard), E2E tests (A–T) passing. **7E**: `/reservations` list/filter/sort/pagination UI, `/reservations/[id]` detail page, create/modify/cancel dialogs with `expectedVersion` & retry-safe idempotency keys, RBAC gating, and Jest unit tests |
 | 8 | OTA integration framework | Pending | Adapter interface + Booking, MMT, Goibibo, Agoda, Expedia, Airbnb |
 | 9 | Revenue management | Pending | Pickup/occupancy signals, competitor analysis, recommendation engine |
 | 10 | Pricing approval | Pending | Manager review, edit, bulk approve/reject, audit history |
@@ -39,23 +39,31 @@
 
 | # | Module | Status | Blockers / Dependencies |
 | :--- | :--- | :--- | :--- |
-| 1 | Mint Master Admin | Pending | Phase 3 (Auth & Multi-tenancy) |
-| 2 | Hotel registration | Pending | Phase 3 |
-| 3 | Multi-tenant management | Pending | Phase 3 |
-| 4 | Multi-property management | Pending | Phase 4 |
-| 5 | Room type management | Pending | Phase 5 |
-| 6 | Centralized inventory | Pending | Phase 5 |
+| 1 | Mint Master Admin | Completed (Phase 3) | Controlled env bootstrap, `/admin/tenants`, `/admin/audit-logs` |
+| 2 | Hotel registration | Completed (Phase 3–4) | Atomic tenant + owner + property + Starter trial registration |
+| 3 | Multi-tenant management | Completed (Phase 3) | `JwtAuthGuard`, `RolesGuard`, `TenantContextGuard`, strict `tenantId` scoping |
+| 4 | Multi-property management | Completed (Phase 4) | Paginated/filtered property CRUD, `UserPropertyAccess`, frontend pages |
+| 5 | Room type management | Completed (Phase 4) | Room type CRUD, unique code per property, occupancy bounds, UI |
+| 6 | Centralized inventory | Completed (Phase 5) | `InventoryDay`, `FOR UPDATE` locking, idempotency keys, `/inventory` UI |
 | 7 | OTA account management | Blocked (External) | Requires authorized OTA connectivity partner agreements/sandbox credentials for live testing |
-| 8 | OTA room mapping | Pending | Phase 5 & 8 |
+| 8 | OTA room mapping | Pending | Phase 8 |
 | 9 | Rate plan mapping | Pending | Phase 6 & 8 |
-| 10 | Rate management | Pending | Phase 6 |
-| 11 | Reservation synchronization | Pending | Phase 7 & 8 |
+| 10 | Rate management | Completed (Phase 6) | `RatePlan`, `RateDay`, `RateAuditLog`, optimistic concurrency, `/rates` calendar UI |
+| 11 | Reservation synchronization | In Progress (Phase 7 Direct Lifecycle Complete) | Direct reservation backend & `/reservations` frontend UI complete; Phase 8 OTA webhook ingestion pending |
 | 12 | Pricing recommendation engine | Pending | Phase 9 (needs historical/inventory baseline) |
 | 13 | Hotel manager pricing approval | Pending | Phase 10 |
-| 14 | Competitor rate analysis | Blocked (External) | Requires licensed/approved competitor rate data provider selection |
+| 14 | Competitor rate analysis | Pending | Manual entry for initial release (approved decision) |
 | 15 | Revenue reporting | Pending | Phase 11 |
-| 16 | User and role management | Pending | Phase 3 |
-| 17 | Notifications | Pending | Phase 3 & 7 |
+| 16 | User and role management | Completed (Phase 3) | Tenant-scoped user creation, RBAC & `UserPropertyAccess` management |
+| 17 | Notifications | Pending | Phase 7 |
 | 18 | Synchronization logs | Pending | Phase 8 |
-| 19 | Subscription management | Pending | Phase 4 (billing provider decision pending) |
+| 19 | Subscription management | Foundation Complete (Phase 4) | `SubscriptionPlan` & `TenantSubscription` + plan limit enforcement (Razorpay billing deferred) |
 
+---
+
+## 4. Phase 5 Verification Summary (Centralized Room Inventory)
+
+- **Migration**: `20261203071733_add_inventory_engine` (`inventory_days`, `inventory_idempotency_keys`, `chk_inventory_non_negative`, `chk_inventory_available_le_total`, `chk_inventory_balance`, `chk_inventory_stay_bounds`).
+- **API Endpoints** (`/api/v1/properties/:propertyId/inventory`): `GET /`, `PUT /day`, `PUT /bulk`, `POST /adjust`, `POST /block`, `PATCH /stop-sell`, `GET /history`.
+- **Concurrency & Security Safeguards**: `prisma.$transaction` with deterministic `ORDER BY "inventoryDate" ASC FOR UPDATE` row locking, `InventoryIdempotencyKey` deduplication, `INVENTORY_READ`/`INVENTORY_WRITE` RBAC, `TenantContextGuard`, `UserPropertyAccess` enforcement, and `AuditLog` tracking.
+- **Test Results**: `@mint/shared` 4/4, `@mint/api` unit 6/6, `@mint/web` 2/2, `@mint/api` E2E 18/18 (`app`, `security`, `phase4`, `phase5-inventory`).

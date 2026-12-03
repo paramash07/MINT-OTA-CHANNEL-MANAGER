@@ -13,11 +13,14 @@ The Reservation Engine ingests bookings, modifications, and cancellations from c
 
 ---
 
-## 3. Idempotent Event Processing
+## 3. Idempotent Event Processing & Direct Creation *(Phase 7C)*
 
-OTAs frequently retry webhooks or return overlapping windows during polling. MINT guarantees idempotency via:
-- **`externalEventId` / `rawPayloadHash`**: Checked against `reservation_events` inside the database transaction.
-- If `(tenantId, externalEventId)` already exists, the event is acknowledged as a no-op without mutating inventory.
+- **`externalEventId` / `payloadHash`**: Checked against `reservation_events` (`@@unique([tenantId, source, externalEventId])`) inside the database transaction.
+- **Claim-First Idempotency (Implemented in Phase 7C)**: `POST /properties/:propertyId/reservations` claims `(tenantId, endpoint, idempotencyKey)` via `INSERT ... ON CONFLICT DO NOTHING` + `SELECT ... FOR UPDATE` on `reservation_idempotency_keys`, stores a SHA-256 `requestHash` (no raw PII), replays the cached response on matching payload, returns `409 Conflict` on payload mismatch, and automatically rolls back the claim if the booking fails.
+- **Inventory & Pricing Coupling (Phase 7B–7D)**:
+  - Creation (`createReservation`) resolves nightly rates from active `RateDay` (fallback `RoomType.defaultBaseRate` when no `RateDay` exists and `defaultBaseRate > 0`) using `Prisma.Decimal` arithmetic and calls `InventoryService.allocateInventoryInTx(tx, ...)`.
+  - Modification (`modifyReservation`) locks the `Reservation` (`FOR UPDATE`), verifies `expectedVersion`, preserves unchanged `(roomTypeId, ratePlanId, date)` nightly rates while pricing new/changed nights from `RateDay`/`defaultBaseRate`, and applies net inventory deltas via `InventoryService.applyReservationNetDeltaInTx(tx, oldAllocations, newAllocations)` (guest-only edits touch zero inventory rows).
+  - Cancellation (`cancelReservation`) locks the `Reservation`, verifies `expectedVersion` and non-cancelled status, restores inventory via `InventoryService.releaseInventoryInTx(tx, ...)`, and records `RESERVATION_CANCELLED` in `audit_logs` (zero PII).
 
 ---
 

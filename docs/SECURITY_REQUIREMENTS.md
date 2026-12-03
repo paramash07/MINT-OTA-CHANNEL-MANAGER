@@ -2,25 +2,27 @@
 
 ## 1. Multi-Tenant Isolation
 
-- **Backend Enforcement**: Every tenant-scoped NestJS route uses a `TenantContextGuard` that extracts `tenantId` from the verified JWT payload.
-- **Database Scoping**: Every Prisma query/mutation on tenant-scoped tables MUST include `tenantId` in the `where` clause (reinforced by Prisma middleware/extension checks).
-- **Property Scoping**: Non-owner users are further restricted by `user_property_access` rows so a manager at Property A cannot read or mutate Property B.
+- **Backend Enforcement**: `JwtAuthGuard` and `RolesGuard` are registered globally (`APP_GUARD`); every endpoint requires authentication unless explicitly marked `@Public()`. Tenant-scoped controllers apply `TenantContextGuard`, which rejects unauthenticated, tenantless, or `MINT_MASTER_ADMIN` requests on hotel endpoints.
+- **Database Scoping**: Every tenant-scoped Prisma query and mutation scopes by `tenant.tenantId` derived from the verified JWT + database user record—never from a client-supplied `tenantId`.
+- **Property Scoping**: `PropertiesService` verifies `property.tenantId === tenant.tenantId` and enforces `UserPropertyAccess` membership for non-owner/non-admin roles (`PROPERTY_MANAGER`, `REVENUE_MANAGER`, `STAFF`, `VIEWER`).
 
 ---
 
 ## 2. Authentication & Authorization (RBAC)
 
-- **Passwords**: Hashed with Argon2id (or bcrypt with cost >= 12).
+- **Passwords**: Hashed with **Argon2id** via `hash-wasm` (`memorySize: 65536`, `iterations: 3`, `parallelism: 1`).
 - **Tokens**:
-  - Short-lived JWT Access Token (15m) signed with HS256/RS256.
-  - Refresh Token (7d) stored as hashed token in DB and delivered via `HttpOnly`, `Secure`, `SameSite=Lax` cookie, with rotation on use.
+  - Short-lived JWT Access Token (15m).
+  - Refresh Token (7d) stored as a **SHA-256 hash** in `refresh_tokens` (never raw) and delivered via `HttpOnly`, `SameSite=Lax` cookie (`Path=/api/v1/auth`), with rotation and family-wide revocation on reuse detection.
+  - Login rate limiting via `LoginRateLimiterService` (5 failed attempts per 60s window per IP + email, backed by Redis with in-memory fallback).
 - **Roles**:
-  - `MINT_MASTER_ADMIN`: Platform-wide tenant/subscription management (no casual access to guest PII without audited support mode).
+  - `MINT_MASTER_ADMIN`: Platform-wide tenant/audit management (`PLATFORM_TENANTS_READ`, `PLATFORM_TENANTS_WRITE`, `PLATFORM_AUDIT_READ`). Provisioned via controlled environment bootstrap, never public registration.
   - `TENANT_OWNER`: Full access across all properties in their tenant.
-  - `PROPERTY_MANAGER`: Manage inventory, rates, mappings, reservations, and pricing approvals for assigned properties.
-  - `REVENUE_MANAGER`: View inventory/reports, manage competitors, and approve/reject pricing recommendations.
-  - `STAFF`: View reservations and inventory; cannot change OTA credentials or approve pricing.
-  - `VIEWER`: Read-only dashboard and reporting access.
+  - `HOTEL_ADMIN`: Full administrative access across their tenant.
+  - `PROPERTY_MANAGER`: Manage assigned properties and room types; read tenant users.
+  - `REVENUE_MANAGER`: Read assigned properties and room types (Revenue & Pricing modules in Phases 9–10).
+  - `STAFF`: Read assigned properties, room types, inventory, and rates; create, modify, and cancel reservations (`RESERVATIONS_READ`, `RESERVATIONS_WRITE`, all actions audited).
+  - `VIEWER`: Read-only access to assigned properties, room types, inventory, rates, and reservations (`RESERVATIONS_READ`).
 
 ---
 
@@ -34,7 +36,7 @@
 
 ## 4. Transactional & Webhook Security
 
-- **Inventory & Reservations**: All mutations run inside `prisma.$transaction` with deterministic row locking to prevent race conditions and overselling.
+- **Inventory & Rates**: All inventory and rate mutations run inside `prisma.$transaction` with deterministic `SELECT ... FOR UPDATE` row locking ordered by date (`inventoryDate` / `rateDate`), enforced by PostgreSQL `CHECK` constraints (`chk_inventory_*`, `chk_rate_*`), optimistic concurrency (`expectedVersion` on `PUT /rates/day`), and deduplicated via `InventoryIdempotencyKey` / `RateIdempotencyKey`. `STAFF` and `VIEWER` have read-only access (`RATES_READ`, `INVENTORY_READ`).
 - **Webhook Verification**: Inbound OTA webhooks verify HMAC signatures or mTLS/allowlisted provider IPs before parsing.
 - **Idempotency**: Duplicate webhook deliveries or BullMQ retries are safely deduplicated via `reservation_events` and `sync_logs.idempotencyKey`.
 
@@ -47,5 +49,5 @@ Immutable `audit_logs` capture:
 - OTA connection creation, credential updates, and mapping changes
 - Manual inventory stop-sell/allotment overrides
 - Pricing recommendation approvals, edits, and rejections (`pricing_approval_logs`)
-- Master Admin tenant status/subscription changes
+- **Guest PII Redaction**: `AuditService.SENSITIVE_KEY_PATTERN` redacts `guestName`, `guestEmail`, `guestPhone`, `email`, and `phone` (in addition to passwords, tokens, secrets, hashes, keys, authorization, and cookies) before persisting `audit_logs.metadataJson`. `ReservationsService` logs only non-PII booking metadata (`reservationCode`, `propertyId`, `source`, dates, counts, currency, totals, `cancellationReason`) across creation, modification, and cancellation, and hashes canonical requests with SHA-256 in `reservation_idempotency_keys`.
 

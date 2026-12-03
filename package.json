@@ -1,0 +1,28 @@
+{
+  "name": "mint-ota-channel-manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MINT – OTA Channel Manager & Revenue Management System",
+  "packageManager": "pnpm@12.25.1",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel -r run dev",
+    "dev:web": "pnpm --filter @mint/web run dev",
+    "dev:api": "pnpm --filter @mint/api run dev",
+    "build": "pnpm --filter @mint/shared run build && pnpm --filter @mint/api run build && pnpm --filter @mint/web run build",
+    "lint": "pnpm -r run lint",
+    "test": "pnpm -r run test",
+    "typecheck": "pnpm -r run typecheck",
+    "format": "prettier --write \"apps/**/*.{ts,tsx,js,json,css}\" \"packages/**/*.{ts,tsx,js,json}\"",
+    "db:generate": "pnpm --filter @mint/api run db:generate",
+    "db:migrate": "pnpm --filter @mint/api run db:migrate",
+    "db:studio": "pnpm --filter @mint/api run db:studio"
+  },
+  "devDependencies": {
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.3"
+  }
+}
