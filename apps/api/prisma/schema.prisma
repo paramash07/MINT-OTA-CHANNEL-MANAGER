@@ -70,6 +70,69 @@ enum ReservationEventStatus {
   FAILED
 }
 
+enum OtaProviderCode {
+  BOOKING_COM
+  MAKEMYTRIP
+  GOIBIBO
+  AGODA
+  EXPEDIA
+  AIRBNB
+}
+
+enum OtaChannelAccountStatus {
+  DISCONNECTED
+  CONNECTING
+  CONNECTED
+  ERROR
+  DISABLED
+}
+
+enum OtaMappingStatus {
+  ACTIVE
+  INACTIVE
+  INVALID
+}
+
+enum OtaSyncDirection {
+  OUTBOUND
+  INBOUND
+}
+
+enum OtaSyncEntityType {
+  INVENTORY
+  RATE
+  RESERVATION
+  CONNECTION
+  CATALOG
+}
+
+enum OtaSyncJobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  DEAD_LETTERED
+}
+
+enum OtaWebhookStatus {
+  RECEIVED
+  VERIFIED
+  REJECTED
+  QUEUED
+  PROCESSED
+  DUPLICATE
+  FAILED
+}
+
+enum OtaWebhookEventType {
+  RESERVATION_NEW
+  RESERVATION_MODIFY
+  RESERVATION_CANCEL
+  PROPERTY_UPDATE
+  OTHER
+}
+
 enum UserRole {
   MINT_MASTER_ADMIN
   TENANT_OWNER
@@ -98,20 +161,27 @@ model Tenant {
   createdAt    DateTime         @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime         @updatedAt @db.Timestamptz(6)
 
-  users         User[]
-  properties    Property[]
-  roomTypes     RoomType[]
-  userAccesses  UserPropertyAccess[]
-  refreshTokens RefreshToken[]
-  auditLogs     AuditLog[]
-  subscription  TenantSubscription?
-  inventoryDays InventoryDay[]
-  ratePlans         RatePlan[]
-  rateDays          RateDay[]
-  rateAudits        RateAuditLog[]
-  reservations      Reservation[]
-  reservationRooms  ReservationRoom[]
-  reservationEvents ReservationEvent[]
+  users               User[]
+  properties          Property[]
+  roomTypes           RoomType[]
+  userAccesses        UserPropertyAccess[]
+  refreshTokens       RefreshToken[]
+  auditLogs           AuditLog[]
+  subscription        TenantSubscription?
+  inventoryDays       InventoryDay[]
+  ratePlans           RatePlan[]
+  rateDays            RateDay[]
+  rateAudits          RateAuditLog[]
+  reservations        Reservation[]
+  reservationRooms    ReservationRoom[]
+  reservationEvents   ReservationEvent[]
+  otaChannelAccounts  OtaChannelAccount[]
+  otaPropertyMappings OtaPropertyMapping[]
+  otaRoomMappings     OtaRoomMapping[]
+  otaRatePlanMappings OtaRatePlanMapping[]
+  otaSyncJobs         OtaSyncJob[]
+  otaSyncHistory      OtaSyncHistory[]
+  otaWebhookEvents    OtaWebhookEvent[]
 
   @@index([status])
   @@map("tenants")
@@ -156,15 +226,23 @@ model Property {
   createdAt    DateTime     @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime     @updatedAt @db.Timestamptz(6)
 
-  tenant        Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  roomTypes     RoomType[]
-  userAccesses  UserPropertyAccess[]
-  inventoryDays InventoryDay[]
-  ratePlans    RatePlan[]
-  rateDays     RateDay[]
-  rateAudits   RateAuditLog[]
-  reservations Reservation[]
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  roomTypes           RoomType[]
+  userAccesses        UserPropertyAccess[]
+  inventoryDays       InventoryDay[]
+  ratePlans           RatePlan[]
+  rateDays            RateDay[]
+  rateAudits          RateAuditLog[]
+  reservations        Reservation[]
+  otaChannelAccounts  OtaChannelAccount[]
+  otaPropertyMappings OtaPropertyMapping[]
+  otaRoomMappings     OtaRoomMapping[]
+  otaRatePlanMappings OtaRatePlanMapping[]
+  otaSyncJobs         OtaSyncJob[]
+  otaSyncHistory      OtaSyncHistory[]
+  otaWebhookEvents    OtaWebhookEvent[]
 
+  @@unique([tenantId, id])
   @@index([tenantId])
   @@index([tenantId, isActive])
   @@map("properties")
@@ -204,15 +282,18 @@ model RoomType {
   createdAt          DateTime @default(now()) @db.Timestamptz(6)
   updatedAt          DateTime @updatedAt @db.Timestamptz(6)
 
-  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  property      Property       @relation(fields: [propertyId], references: [id], onDelete: Cascade)
-  inventoryDays InventoryDay[]
-  ratePlans        RatePlan[]
-  rateDays         RateDay[]
-  rateAudits       RateAuditLog[]
-  reservationRooms ReservationRoom[]
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property            Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  inventoryDays       InventoryDay[]
+  ratePlans           RatePlan[]
+  rateDays            RateDay[]
+  rateAudits          RateAuditLog[]
+  reservationRooms    ReservationRoom[]
+  otaRoomMappings     OtaRoomMapping[]
+  otaRatePlanMappings OtaRatePlanMapping[]
 
   @@unique([propertyId, code])
+  @@unique([tenantId, propertyId, id])
   @@index([tenantId, propertyId])
   @@map("room_types")
 }
@@ -355,14 +436,16 @@ model RatePlan {
   createdAt    DateTime @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime @updatedAt @db.Timestamptz(6)
 
-  tenant     Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  property   Property       @relation(fields: [propertyId], references: [id], onDelete: Cascade)
-  roomType   RoomType?      @relation(fields: [roomTypeId], references: [id], onDelete: SetNull)
-  rateDays         RateDay[]
-  rateAudits       RateAuditLog[]
-  reservationRooms ReservationRoom[]
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property            Property             @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  roomType            RoomType?            @relation(fields: [roomTypeId], references: [id], onDelete: SetNull)
+  rateDays            RateDay[]
+  rateAudits          RateAuditLog[]
+  reservationRooms    ReservationRoom[]
+  otaRatePlanMappings OtaRatePlanMapping[]
 
   @@unique([propertyId, code])
+  @@unique([tenantId, propertyId, id])
   @@index([tenantId, propertyId])
   @@index([tenantId, propertyId, isActive])
   @@map("rate_plans")
@@ -457,11 +540,13 @@ model Reservation {
   createdAt             DateTime          @default(now()) @db.Timestamptz(6)
   updatedAt             DateTime          @updatedAt @db.Timestamptz(6)
 
-  tenant   Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  property Property           @relation(fields: [propertyId], references: [id], onDelete: Cascade)
-  rooms    ReservationRoom[]
-  events   ReservationEvent[]
+  tenant           Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property         Property           @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  rooms            ReservationRoom[]
+  events           ReservationEvent[]
+  otaWebhookEvents OtaWebhookEvent[]
 
+  @@unique([tenantId, id])
   @@index([tenantId, propertyId, checkInDate])
   @@index([tenantId, propertyId, status])
   @@index([tenantId, source, externalReservationId])
@@ -526,4 +611,207 @@ model ReservationIdempotencyKey {
   @@unique([tenantId, endpoint, idempotencyKey])
   @@index([createdAt])
   @@map("reservation_idempotency_keys")
+}
+
+model OtaProvider {
+  id           String          @id @default(uuid()) @db.Uuid
+  code         OtaProviderCode @unique
+  name         String          @db.VarChar(150)
+  description  String?         @db.VarChar(500)
+  isActive     Boolean         @default(true)
+  capabilities Json?
+  createdAt    DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime        @updatedAt @db.Timestamptz(6)
+
+  channelAccounts OtaChannelAccount[]
+
+  @@map("ota_providers")
+}
+
+model OtaChannelAccount {
+  id                   String                  @id @default(uuid()) @db.Uuid
+  tenantId             String                  @db.Uuid
+  propertyId           String                  @db.Uuid
+  providerId           String                  @db.Uuid
+  status               OtaChannelAccountStatus @default(DISCONNECTED)
+  lastHealthCheckAt    DateTime?               @db.Timestamptz(6)
+  lastSuccessfulSyncAt DateTime?               @db.Timestamptz(6)
+  lastErrorCode        String?                 @db.VarChar(100)
+  createdAt            DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime                @updatedAt @db.Timestamptz(6)
+
+  tenant           Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property         Property             @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  provider         OtaProvider          @relation(fields: [providerId], references: [id], onDelete: Restrict)
+  propertyMappings OtaPropertyMapping[]
+  roomMappings     OtaRoomMapping[]
+  ratePlanMappings OtaRatePlanMapping[]
+  syncJobs         OtaSyncJob[]
+  syncHistory      OtaSyncHistory[]
+  webhookEvents    OtaWebhookEvent[]
+
+  @@unique([tenantId, id])
+  @@unique([tenantId, propertyId, providerId])
+  @@index([tenantId, status])
+  @@index([tenantId, propertyId])
+  @@map("ota_channel_accounts")
+}
+
+model OtaPropertyMapping {
+  id                   String           @id @default(uuid()) @db.Uuid
+  tenantId             String           @db.Uuid
+  accountId            String           @db.Uuid
+  propertyId           String           @db.Uuid
+  externalPropertyId   String           @db.VarChar(150)
+  externalPropertyName String?          @db.VarChar(255)
+  status               OtaMappingStatus @default(ACTIVE)
+  createdAt            DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime         @updatedAt @db.Timestamptz(6)
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+
+  @@unique([tenantId, accountId, propertyId])
+  @@unique([tenantId, accountId, externalPropertyId])
+  @@index([tenantId, propertyId, status])
+  @@map("ota_property_mappings")
+}
+
+model OtaRoomMapping {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @db.Uuid
+  accountId        String           @db.Uuid
+  propertyId       String           @db.Uuid
+  roomTypeId       String           @db.Uuid
+  externalRoomId   String           @db.VarChar(150)
+  externalRoomName String?          @db.VarChar(255)
+  status           OtaMappingStatus @default(ACTIVE)
+  createdAt        DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime         @updatedAt @db.Timestamptz(6)
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  roomType RoomType          @relation(fields: [tenantId, propertyId, roomTypeId], references: [tenantId, propertyId, id], onDelete: Cascade)
+
+  @@unique([tenantId, accountId, roomTypeId])
+  @@unique([tenantId, accountId, externalRoomId])
+  @@index([tenantId, propertyId, status])
+  @@map("ota_room_mappings")
+}
+
+model OtaRatePlanMapping {
+  id                   String           @id @default(uuid()) @db.Uuid
+  tenantId             String           @db.Uuid
+  accountId            String           @db.Uuid
+  propertyId           String           @db.Uuid
+  roomTypeId           String           @db.Uuid
+  ratePlanId           String           @db.Uuid
+  externalRatePlanId   String           @db.VarChar(150)
+  externalRatePlanName String?          @db.VarChar(255)
+  status               OtaMappingStatus @default(ACTIVE)
+  createdAt            DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime         @updatedAt @db.Timestamptz(6)
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  roomType RoomType          @relation(fields: [tenantId, propertyId, roomTypeId], references: [tenantId, propertyId, id], onDelete: Cascade)
+  ratePlan RatePlan          @relation(fields: [tenantId, propertyId, ratePlanId], references: [tenantId, propertyId, id], onDelete: Cascade)
+
+  @@unique([tenantId, accountId, roomTypeId, ratePlanId])
+  @@unique([tenantId, accountId, externalRatePlanId])
+  @@index([tenantId, propertyId, status])
+  @@map("ota_rate_plan_mappings")
+}
+
+model OtaSyncJob {
+  id             String            @id @default(uuid()) @db.Uuid
+  tenantId       String            @db.Uuid
+  accountId      String            @db.Uuid
+  propertyId     String            @db.Uuid
+  direction      OtaSyncDirection
+  entityType     OtaSyncEntityType
+  entityId       String?           @db.VarChar(150)
+  idempotencyKey String            @db.VarChar(128)
+  payloadHash    String            @db.VarChar(64)
+  status         OtaSyncJobStatus  @default(QUEUED)
+  attemptCount   Int               @default(0)
+  maxAttempts    Int               @default(5)
+  nextAttemptAt  DateTime?         @db.Timestamptz(6)
+  lastAttemptAt  DateTime?         @db.Timestamptz(6)
+  lastErrorCode  String?           @db.VarChar(100)
+  createdAt      DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime          @updatedAt @db.Timestamptz(6)
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  history  OtaSyncHistory[]
+
+  @@unique([tenantId, idempotencyKey])
+  @@unique([tenantId, id])
+  @@index([tenantId, accountId, status, nextAttemptAt])
+  @@index([tenantId, propertyId, createdAt])
+  @@map("ota_sync_jobs")
+}
+
+model OtaSyncHistory {
+  id                 String            @id @default(uuid()) @db.Uuid
+  tenantId           String            @db.Uuid
+  accountId          String            @db.Uuid
+  propertyId         String            @db.Uuid
+  jobId              String?           @db.Uuid
+  direction          OtaSyncDirection
+  entityType         OtaSyncEntityType
+  idempotencyKey     String            @db.VarChar(128)
+  status             OtaSyncJobStatus
+  attemptCount       Int
+  httpStatus         Int?
+  errorCode          String?           @db.VarChar(100)
+  errorMessage       String?           @db.VarChar(1000)
+  payloadSummaryJson Json?
+  startedAt          DateTime          @default(now()) @db.Timestamptz(6)
+  completedAt        DateTime?         @db.Timestamptz(6)
+  createdAt          DateTime          @default(now()) @db.Timestamptz(6)
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  job      OtaSyncJob?       @relation(fields: [tenantId, jobId], references: [tenantId, id])
+
+  @@unique([tenantId, jobId, attemptCount])
+  @@index([tenantId, accountId, createdAt])
+  @@index([tenantId, propertyId, direction, status])
+  @@index([tenantId, idempotencyKey])
+  @@map("ota_sync_history")
+}
+
+model OtaWebhookEvent {
+  id              String              @id @default(uuid()) @db.Uuid
+  tenantId        String              @db.Uuid
+  accountId       String              @db.Uuid
+  propertyId      String              @db.Uuid
+  reservationId   String?             @db.Uuid
+  externalEventId String              @db.VarChar(150)
+  eventType       OtaWebhookEventType
+  payloadHash     String              @db.VarChar(64)
+  status          OtaWebhookStatus    @default(RECEIVED)
+  signatureValid  Boolean?
+  receivedAt      DateTime            @default(now()) @db.Timestamptz(6)
+  processedAt     DateTime?           @db.Timestamptz(6)
+  lastErrorCode   String?             @db.VarChar(100)
+  createdAt       DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime            @updatedAt @db.Timestamptz(6)
+
+  tenant      Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account     OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  property    Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  reservation Reservation?      @relation(fields: [tenantId, reservationId], references: [tenantId, id])
+
+  @@unique([tenantId, accountId, externalEventId])
+  @@index([tenantId, propertyId, receivedAt])
+  @@index([tenantId, status, receivedAt])
+  @@map("ota_webhook_events")
 }

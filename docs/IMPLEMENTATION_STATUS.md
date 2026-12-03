@@ -1,8 +1,8 @@
 # MINT – Implementation Status Tracker
 
 **Last Updated**: 2026-12-03  
-**Current Phase**: Phase 7E – Reservation Management Frontend (Completed)  
-**Next Milestone**: Phase 8 – OTA Integration Framework
+**Current Phase**: Phase 8A – OTA Database and Architecture Foundation (Completed)  
+**Next Milestone**: Phase 8B – OTA Integration Implementation
 
 ---
 
@@ -27,7 +27,8 @@
 | 5 | Room and inventory management | Completed | Migration `20261203071733_add_inventory_engine` (`InventoryDay`, `InventoryIdempotencyKey`, 4 PostgreSQL `CHECK` constraints); `SELECT ... FOR UPDATE` row locking; daily/bulk/adjust/block/stop-sell/history endpoints; `/inventory` calendar UI; 18/18 API E2E + 12/12 unit tests passing |
 | 6 | Rate management | Completed | Migration `20261203073116_add_rate_management` (`RatePlan`, `RateDay`, `RateAuditLog`, `RateIdempotencyKey`, 4 PostgreSQL `CHECK` constraints); `FOR UPDATE` + `expectedVersion` optimistic concurrency; `/rates` calendar UI; unit & E2E tests passing |
 | 7 | Reservation engine | Completed (Phase 7A–7E Complete) | **7A**: Schema + RBAC + PII redaction. **7B**: `allocateInventoryInTx`, `releaseInventoryInTx`, `applyReservationNetDeltaInTx`. **7C**: `POST /reservations` (`DIRECT`), decimal pricing, claim-first idempotency. **7D**: `GET` list/detail/history, `PATCH` modify (net-delta inventory + preserved snapshot pricing + `expectedVersion`), `POST .../cancel` (inventory release + double-cancel guard), E2E tests (A–T) passing. **7E**: `/reservations` list/filter/sort/pagination UI, `/reservations/[id]` detail page, create/modify/cancel dialogs with `expectedVersion` & retry-safe idempotency keys, RBAC gating, and Jest unit tests |
-| 8 | OTA integration framework | Pending | Adapter interface + Booking, MMT, Goibibo, Agoda, Expedia, Airbnb |
+| 8A | OTA database and architecture foundation | Completed | Provider catalog, tenant channel accounts, property/room/rate mappings, sync job/history and webhook event schemas; no adapters, credentials, queues or webhooks implemented |
+| 8B | OTA integration framework | Pending | Credential AES-256-GCM storage, BullMQ workers, adapter interface + Booking, MMT, Goibibo, Agoda, Expedia, Airbnb |
 | 9 | Revenue management | Pending | Pickup/occupancy signals, competitor analysis, recommendation engine |
 | 10 | Pricing approval | Pending | Manager review, edit, bulk approve/reject, audit history |
 | 11 | Reporting | Pending | Revenue, ADR, RevPAR, channel mix, sync logs |
@@ -45,9 +46,9 @@
 | 4 | Multi-property management | Completed (Phase 4) | Paginated/filtered property CRUD, `UserPropertyAccess`, frontend pages |
 | 5 | Room type management | Completed (Phase 4) | Room type CRUD, unique code per property, occupancy bounds, UI |
 | 6 | Centralized inventory | Completed (Phase 5) | `InventoryDay`, `FOR UPDATE` locking, idempotency keys, `/inventory` UI |
-| 7 | OTA account management | Blocked (External) | Requires authorized OTA connectivity partner agreements/sandbox credentials for live testing |
-| 8 | OTA room mapping | Pending | Phase 8 |
-| 9 | Rate plan mapping | Pending | Phase 6 & 8 |
+| 7 | OTA account management | Foundation Complete (Phase 8A) | Tenant/property/provider account schema complete; encrypted credentials and live connection setup remain Phase 8B |
+| 8 | OTA room mapping | Foundation Complete (Phase 8A) | Mapping schema complete; mapping UI and adapter mapping workflows remain Phase 8B |
+| 9 | Rate plan mapping | Foundation Complete (Phase 8A) | Mapping schema complete; mapping UI and OTA publishing remain Phase 8B |
 | 10 | Rate management | Completed (Phase 6) | `RatePlan`, `RateDay`, `RateAuditLog`, optimistic concurrency, `/rates` calendar UI |
 | 11 | Reservation synchronization | In Progress (Phase 7 Direct Lifecycle Complete) | Direct reservation backend & `/reservations` frontend UI complete; Phase 8 OTA webhook ingestion pending |
 | 12 | Pricing recommendation engine | Pending | Phase 9 (needs historical/inventory baseline) |

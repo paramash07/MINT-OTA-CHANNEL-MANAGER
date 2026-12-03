@@ -45,11 +45,31 @@ Every tenant-scoped table includes `tenantId` (UUID) and appropriate composite i
 - **`rate_idempotency_keys`**: `id` (PK), `tenantId`, `endpoint`, `idempotencyKey`, `responseJson`, `createdAt`.
 
 ### 2.4 OTA Connections, Mappings & Sync Logs
-- **`ota_connections`**: `id` (PK), `tenantId`, `propertyId` (FK), `channel` (`BOOKING_COM | MAKEMYTRIP | GOIBIBO | AGODA | EXPEDIA | AIRBNB`), `externalPropertyId`, `encryptedCredentials` (text, AES-256-GCM), `encryptionKeyVersion`, `status` (`CONNECTED | ERROR | DISCONNECTED`), `lastHealthCheckAt`.
-  - Unique index: `(tenantId, propertyId, channel)`.
-- **`ota_room_mappings`**: `id` (PK), `tenantId`, `otaConnectionId` (FK), `roomTypeId` (FK), `externalRoomId`, `externalRoomName`, `isActive`.
-- **`ota_rate_plan_mappings`**: `id` (PK), `tenantId`, `otaConnectionId` (FK), `ratePlanId` (FK), `roomTypeId` (FK), `externalRatePlanId`, `externalRatePlanName`, `isActive`.
-- **`sync_logs`**: `id` (PK), `tenantId`, `propertyId`, `otaConnectionId` (FK), `direction` (`OUTBOUND | INBOUND`), `entityType` (`INVENTORY | RATE | RESERVATION`), `idempotencyKey`, `status` (`PENDING | SUCCESS | FAILED | RETRYING`), `attemptCount`, `httpStatus`, `errorMessage`, `payloadSummaryJson`, `createdAt`.
+**Phase 8A foundation implemented.** The provider-independent OTA persistence layer is additive and does not add credential storage or queue/webhook implementations.
+
+- **`ota_providers`**: `id` (PK), `code` (`BOOKING_COM | MAKEMYTRIP | GOIBIBO | AGODA | EXPEDIA | AIRBNB`), `name`, `description`, `isActive`, `capabilitiesJson`, timestamps.
+  - Provider catalog is global rather than tenant-owned.
+  - Unique index: `code`.
+- **`ota_channel_accounts`**: `id` (PK), `tenantId` (FK), `propertyId` (FK), `providerId` (FK), `status` (`DISCONNECTED | CONNECTING | CONNECTED | ERROR | DISABLED`), `lastHealthCheckAt`, `lastSuccessfulSyncAt`, `lastErrorCode`, timestamps.
+  - Tenant-owned account for one provider and property.
+  - No plaintext or encrypted credential fields exist in Phase 8A; credential storage belongs to Phase 8B.
+  - Unique index: `(tenantId, propertyId, providerId)`.
+  - Composite unique: `(tenantId, id)` supports tenant-safe relations.
+- **`ota_property_mappings`**: `id` (PK), `tenantId`, `accountId` (FK), `propertyId` (FK), `externalPropertyId`, `externalPropertyName`, `status` (`ACTIVE | INACTIVE | INVALID`), timestamps.
+  - Unique indexes: `(tenantId, accountId, propertyId)` and `(tenantId, accountId, externalPropertyId)`.
+- **`ota_room_mappings`**: `id` (PK), `tenantId`, `accountId` (FK), `propertyId` (FK), `roomTypeId` (FK), `externalRoomId`, `externalRoomName`, `status`, timestamps.
+  - Unique indexes: `(tenantId, accountId, roomTypeId)` and `(tenantId, accountId, externalRoomId)`.
+- **`ota_rate_plan_mappings`**: `id` (PK), `tenantId`, `accountId` (FK), `propertyId` (FK), `roomTypeId` (FK), `ratePlanId` (FK), `externalRatePlanId`, `externalRatePlanName`, `status`, timestamps.
+  - Unique indexes: `(tenantId, accountId, roomTypeId, ratePlanId)` and `(tenantId, accountId, externalRatePlanId)`.
+- **`ota_sync_jobs`**: `id` (PK), `tenantId`, `accountId` (FK), `propertyId` (FK), `direction` (`OUTBOUND | INBOUND`), `entityType` (`INVENTORY | RATE | RESERVATION | CONNECTION | CATALOG`), `entityId`, `idempotencyKey`, `payloadHash`, `status` (`QUEUED | RUNNING | SUCCEEDED | FAILED | CANCELLED | DEAD_LETTERED`), attempt limits/timestamps/error code.
+  - Unique index: `(tenantId, idempotencyKey)` for tenant-scoped deduplication.
+- **`ota_sync_history`**: immutable attempt record with tenant/account/property/job, direction, entity type, idempotency key, status, attempt count, HTTP status, redacted error code/message, payload summary and timestamps.
+  - Unique index: `(tenantId, jobId, attemptCount)`.
+- **`ota_webhook_events`**: `id` (PK), `tenantId`, `accountId` (FK), `propertyId` (FK), optional `reservationId` (FK), external event ID, event type, payload hash, status, signature-valid flag, received/processed timestamps and last error code.
+  - Unique index: `(tenantId, accountId, externalEventId)`.
+  - Stores no raw payload or credentials.
+
+**Tenant safety:** `tenantId` is present on every tenant-owned OTA record. Composite foreign keys bind OTA accounts to `(tenantId, propertyId)`, room/rate mappings to tenant-scoped room/rate records, sync records to tenant-scoped accounts/properties, and webhook reservations to tenant-scoped reservations. Invalid cross-tenant relations are rejected by PostgreSQL.
 
 ### 2.5 Reservations *(Foundation Implemented in Phase 7A)*
 - **`reservations`**: `id` (PK), `reservationCode` (unique), `tenantId` (FK), `propertyId` (FK), `source` (`DIRECT | BOOKING_COM | MAKEMYTRIP | GOIBIBO | AGODA | EXPEDIA | AIRBNB | OTHER`), `externalReservationId` (nullable), `status` (`CONFIRMED | MODIFIED | CANCELLED | UNMAPPED_ATTENTION_REQUIRED`), `checkInDate` (`DATE`), `checkOutDate` (`DATE`), `nights` (int), `currency` (`char(3)`), `totalAmount` (`decimal(12,2)`), `guestName`, `guestEmail`, `guestPhone`, `specialRequests`, `bookedAt`, `cancelledAt`, `cancellationReason`, `version` (int), `createdAt`, `updatedAt`.
