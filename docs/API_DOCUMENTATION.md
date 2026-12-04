@@ -90,13 +90,36 @@
 | `GET` | `/properties/:propertyId/ota/accounts` | List tenant/property OTA channel accounts |
 | `POST` | `/properties/:propertyId/ota/accounts` | Create an account and optionally save AES-256-GCM encrypted credentials |
 | `GET` | `/properties/:propertyId/ota/accounts/:accountId` | View non-sensitive account status and property mapping |
-| `PATCH` | `/properties/:propertyId/ota/accounts/:accountId` | Update external property mapping settings |
+| `PATCH` | `/properties/:propertyId/ota/accounts/:accountId` | Update external property mapping settings (requires `ota_mappings:write` when mapping fields are sent; see Phase 8C.1) |
 | `PUT` | `/properties/:propertyId/ota/accounts/:accountId/credentials` | Replace credentials using the active encryption key |
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/credentials/rotate` | Decrypt and re-encrypt existing credentials with the active key version |
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/active` | Set account active state |
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/activate` | Activate an account with stored credentials |
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/deactivate` | Disable an account |
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/disconnect` | Revoke credentials and disconnect an account |
+
+### Phase 8C.1 Property Mapping APIs
+
+Reads require `ota_mappings:read`; writes require `ota_mappings:write` (separate from `ota_accounts:*`). Mappings are never hard-deleted; deactivation sets `status = INACTIVE`. Within a tenant, an external property ID of a provider may be `ACTIVE` on only one MINT property (`409` otherwise).
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/properties/:propertyId/ota/property-mappings?status=` | List the property's OTA property mappings, optionally filtered by `ACTIVE` / `INACTIVE` / `INVALID` |
+| `GET` | `/properties/:propertyId/ota/accounts/:accountId/property-mapping` | View the account's property mapping (`404` if none) |
+| `PUT` | `/properties/:propertyId/ota/accounts/:accountId/property-mapping` | Create (as `ACTIVE`) or replace `externalPropertyId` / `externalPropertyName`; an existing mapping keeps its status |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/property-mapping/activate` | Reactivate a mapping (re-checks duplicate external IDs) |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/property-mapping/deactivate` | Set a mapping `INACTIVE` |
+
+#### Property-mapping fields on the Phase 8B account endpoints
+
+`POST /properties/:propertyId/ota/accounts` and `PATCH /properties/:propertyId/ota/accounts/:accountId` still accept `externalPropertyId` / `externalPropertyName`, but these changes now go through the same write path as the mapping API. Behaviour changes since Phase 8B:
+
+- Sending either field requires `ota_mappings:write` in addition to `ota_accounts:write` (`403` otherwise). Requests without these fields are unaffected.
+- `PATCH` no longer reactivates an `INACTIVE` mapping; it only changes the external ID/name. Use `.../property-mapping/activate`.
+- Duplicate active external property IDs within the tenant and provider are rejected with `409`. On `POST`, the account is not created (the whole request rolls back).
+- `externalPropertyId` must be non-empty and contain no control characters (`400`). Previously an empty string was silently ignored on `POST`.
+- `externalPropertyName` without `externalPropertyId` returns `400` on `POST`, and on `PATCH` when the account has no mapping yet. Previously it was silently ignored.
+- Mapping changes are audited as `OTA_PROPERTY_MAPPING_CREATED` / `OTA_PROPERTY_MAPPING_UPDATED`, in addition to `OTA_ACCOUNT_CREATED` / `OTA_ACCOUNT_UPDATED` (which now records `propertyMappingChanged`).
 
 ---
 

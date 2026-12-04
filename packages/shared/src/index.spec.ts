@@ -84,5 +84,28 @@ describe('@mint/shared contracts', () => {
       hasAllPermissions(UserRole.VIEWER, [Permission.OTA_ACCOUNTS_READ]),
     ).toBe(true);
   });
+
+  it('keeps OTA mapping permissions separate from OTA account permissions', () => {
+    expect(Permission.OTA_MAPPINGS_WRITE).not.toBe(Permission.OTA_ACCOUNTS_WRITE);
+    for (const role of [
+      UserRole.TENANT_OWNER,
+      UserRole.HOTEL_ADMIN,
+      UserRole.PROPERTY_MANAGER,
+    ]) {
+      expect(
+        hasAllPermissions(role, [
+          Permission.OTA_MAPPINGS_READ,
+          Permission.OTA_MAPPINGS_WRITE,
+        ]),
+      ).toBe(true);
+    }
+    for (const role of [UserRole.REVENUE_MANAGER, UserRole.STAFF, UserRole.VIEWER]) {
+      expect(hasAllPermissions(role, [Permission.OTA_MAPPINGS_READ])).toBe(true);
+      expect(hasAllPermissions(role, [Permission.OTA_MAPPINGS_WRITE])).toBe(false);
+    }
+    expect(
+      hasAllPermissions(UserRole.MINT_MASTER_ADMIN, [Permission.OTA_MAPPINGS_READ]),
+    ).toBe(false);
+  });
 });
 

@@ -29,6 +29,8 @@ export enum Permission {
   AUDIT_READ = 'audit:read',
   OTA_ACCOUNTS_READ = 'ota_accounts:read',
   OTA_ACCOUNTS_WRITE = 'ota_accounts:write',
+  OTA_MAPPINGS_READ = 'ota_mappings:read',
+  OTA_MAPPINGS_WRITE = 'ota_mappings:write',
 }
 
 export enum TenantStatus {

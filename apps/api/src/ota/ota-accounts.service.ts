@@ -17,6 +17,10 @@ import {
   UpdateOtaChannelAccountDto,
   UpdateOtaCredentialsDto,
 } from './dto/ota-accounts.dto';
+import {
+  OtaPropertyMappingsService,
+  PropertyMappingWriteResult,
+} from './ota-property-mappings.service';
 
 @Injectable()
 export class OtaAccountsService {
@@ -24,6 +28,7 @@ export class OtaAccountsService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
     private readonly credentialEncryption: CredentialEncryptionService,
+    private readonly propertyMappings: OtaPropertyMappingsService,
   ) {}
 
   async listProviders(tenant: TenantContext, propertyId: string) {
@@ -82,6 +87,18 @@ export class OtaAccountsService {
   ) {
     await this.assertPropertyAccess(tenant, propertyId);
 
+    const mappingRequested =
+      dto.externalPropertyId !== undefined ||
+      dto.externalPropertyName !== undefined;
+    if (mappingRequested) {
+      this.propertyMappings.assertCanWriteMappings(tenant);
+      if (dto.externalPropertyId === undefined) {
+        throw new BadRequestException(
+          'externalPropertyId is required when externalPropertyName is provided',
+        );
+      }
+    }
+
     const provider = await this.prisma.otaProvider.findFirst({
       where: {
         code: dto.providerCode as OtaProviderCode,
@@ -106,6 +123,7 @@ export class OtaAccountsService {
     }
 
     let account;
+    let mappingResult: PropertyMappingWriteResult | undefined;
     try {
       account = await this.prisma.$transaction(async (tx) => {
         const created = await tx.otaChannelAccount.create({
@@ -127,17 +145,17 @@ export class OtaAccountsService {
           },
         });
 
-        if (dto.externalPropertyId) {
-          await tx.otaPropertyMapping.create({
-            data: {
-              tenantId: tenant.tenantId,
-              accountId: created.id,
-              propertyId,
-              externalPropertyId: dto.externalPropertyId.trim(),
-              externalPropertyName: dto.externalPropertyName?.trim() || null,
-              status: 'ACTIVE',
+        if (dto.externalPropertyId !== undefined) {
+          mappingResult = await this.propertyMappings.upsertInTx(
+            tx,
+            tenant,
+            propertyId,
+            { id: created.id, providerId: provider.id },
+            {
+              externalPropertyId: dto.externalPropertyId,
+              externalPropertyName: dto.externalPropertyName ?? null,
             },
-          });
+          );
         }
 
         return created;
@@ -168,6 +186,15 @@ export class OtaAccountsService {
       },
       ipAddress,
     });
+    if (mappingResult) {
+      await this.propertyMappings.recordUpsertAudit(
+        tenant,
+        propertyId,
+        { id: account.id, provider },
+        mappingResult,
+        ipAddress,
+      );
+    }
 
     const full = await this.prisma.otaChannelAccount.findUniqueOrThrow({
       where: { id: account.id },
@@ -192,53 +219,39 @@ export class OtaAccountsService {
     dto: UpdateOtaChannelAccountDto,
     ipAddress?: string,
   ) {
-    await this.assertAccountAccess(tenant, propertyId, accountId);
+    const account = await this.assertAccountAccess(
+      tenant,
+      propertyId,
+      accountId,
+    );
 
-    if (dto.externalPropertyId !== undefined) {
-      const externalPropertyId = dto.externalPropertyId.trim();
-      if (!externalPropertyId) {
-        throw new BadRequestException('externalPropertyId cannot be empty');
-      }
-      await this.prisma.otaPropertyMapping.upsert({
-        where: {
-          tenantId_accountId_propertyId: {
-            tenantId: tenant.tenantId,
-            accountId,
-            propertyId,
-          },
-        },
-        create: {
-          tenantId: tenant.tenantId,
-          accountId,
-          propertyId,
-          externalPropertyId,
-          externalPropertyName: dto.externalPropertyName?.trim() || null,
-          status: 'ACTIVE',
-        },
-        update: {
-          externalPropertyId,
-          ...(dto.externalPropertyName !== undefined
-            ? { externalPropertyName: dto.externalPropertyName.trim() || null }
-            : {}),
-          status: 'ACTIVE',
-        },
-      });
-    } else if (dto.externalPropertyName !== undefined) {
-      await this.prisma.otaPropertyMapping.updateMany({
-        where: {
-          tenantId: tenant.tenantId,
-          accountId,
-          propertyId,
-        },
-        data: {
-          externalPropertyName: dto.externalPropertyName.trim() || null,
-        },
-      });
+    const mappingRequested =
+      dto.externalPropertyId !== undefined ||
+      dto.externalPropertyName !== undefined;
+    if (mappingRequested) {
+      this.propertyMappings.assertCanWriteMappings(tenant);
     }
 
-    await this.prisma.otaChannelAccount.update({
-      where: { id: accountId },
-      data: { updatedAt: new Date() },
+    // Mapping changes go through the shared write path: duplicate checks apply and
+    // an INACTIVE mapping stays INACTIVE (use the property-mapping activate API).
+    const mappingResult = await this.prisma.$transaction(async (tx) => {
+      const result = mappingRequested
+        ? await this.propertyMappings.upsertInTx(
+            tx,
+            tenant,
+            propertyId,
+            { id: accountId, providerId: account.providerId },
+            {
+              externalPropertyId: dto.externalPropertyId,
+              externalPropertyName: dto.externalPropertyName,
+            },
+          )
+        : undefined;
+      await tx.otaChannelAccount.update({
+        where: { id: accountId },
+        data: { updatedAt: new Date() },
+      });
+      return result;
     });
 
     await this.auditService.record({
@@ -247,9 +260,22 @@ export class OtaAccountsService {
       action: 'OTA_ACCOUNT_UPDATED',
       resourceType: 'OtaChannelAccount',
       resourceId: accountId,
-      metadata: { propertyId, settingsChanged: true },
+      metadata: {
+        propertyId,
+        settingsChanged: true,
+        propertyMappingChanged: mappingResult?.changed ?? false,
+      },
       ipAddress,
     });
+    if (mappingResult) {
+      await this.propertyMappings.recordUpsertAudit(
+        tenant,
+        propertyId,
+        account,
+        mappingResult,
+        ipAddress,
+      );
+    }
     return this.getAccount(tenant, propertyId, accountId);
   }
 

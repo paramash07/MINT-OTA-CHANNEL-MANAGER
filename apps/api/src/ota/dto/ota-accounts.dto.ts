@@ -6,18 +6,21 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  Matches,
   MaxLength,
 } from 'class-validator';
+import { EXTERNAL_ID_MESSAGE, EXTERNAL_ID_REGEX } from './ota-property-mappings.dto';
 
 export class CreateOtaChannelAccountDto {
   @ApiProperty({ enum: OtaChannel })
   @IsEnum(OtaChannel)
   providerCode!: OtaChannel;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ description: 'Requires ota_mappings:write' })
   @IsOptional()
   @IsString()
   @MaxLength(150)
+  @Matches(EXTERNAL_ID_REGEX, { message: EXTERNAL_ID_MESSAGE })
   externalPropertyId?: string;
 
   @ApiPropertyOptional()
@@ -33,10 +36,11 @@ export class CreateOtaChannelAccountDto {
 }
 
 export class UpdateOtaChannelAccountDto {
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ description: 'Requires ota_mappings:write' })
   @IsOptional()
   @IsString()
   @MaxLength(150)
+  @Matches(EXTERNAL_ID_REGEX, { message: EXTERNAL_ID_MESSAGE })
   externalPropertyId?: string;
 
   @ApiPropertyOptional()

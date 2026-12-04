@@ -657,6 +657,7 @@ model OtaChannelAccount {
   webhookEvents    OtaWebhookEvent[]
 
   @@unique([tenantId, id])
+  @@unique([tenantId, propertyId, id])
   @@unique([tenantId, propertyId, providerId])
   @@index([tenantId, status])
   @@index([tenantId, propertyId])
@@ -675,7 +676,7 @@ model OtaPropertyMapping {
   updatedAt            DateTime         @updatedAt @db.Timestamptz(6)
 
   tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  account  OtaChannelAccount @relation(fields: [tenantId, propertyId, accountId], references: [tenantId, propertyId, id], onDelete: Cascade, map: "ota_property_mappings_account_property_fkey")
   property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
 
   @@unique([tenantId, accountId, propertyId])
