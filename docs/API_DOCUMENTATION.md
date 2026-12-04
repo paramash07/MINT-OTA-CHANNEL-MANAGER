@@ -145,6 +145,34 @@ Validation and rules:
 - **Audit:** `OTA_ROOM_MAPPING_CREATED`, `_UPDATED`, `_ACTIVATED` and `_DEACTIVATED`, with room type, external IDs and previous values; requests that change nothing are not audited. Responses and audit entries never include OTA credentials.
 - **Database integrity:** foreign keys bind each mapping to `(tenantId, propertyId)` of its OTA account and of its room type (migration `20261204200000_add_ota_room_mapping_account_integrity`).
 
+### Phase 8C.3 Rate Plan Mapping APIs
+
+A rate-plan mapping links one MINT **room type + rate plan** pair to one external rate-plan ID on one OTA channel account. It always sits under the room mapping for the same account and room type, so the OTA product is identified by the external room ID plus the external rate-plan ID. Reads require `ota_mappings:read`; writes require `ota_mappings:write`. Both are checked by the route guard and again in the service. No other API, including the OTA account endpoints, can create or change rate-plan mappings.
+
+`…/:ratePlanId` below is short for `/properties/:propertyId/ota/accounts/:accountId/room-mappings/:roomTypeId/rate-plan-mappings/:ratePlanId`.
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/properties/:propertyId/ota/rate-plan-mappings?status=&accountId=&roomTypeId=&ratePlanId=` | List the property's rate-plan mappings across accounts, with optional filters |
+| `GET` | `/properties/:propertyId/ota/accounts/:accountId/rate-plan-mappings?status=&roomTypeId=&ratePlanId=` | List one account's rate-plan mappings |
+| `GET` | `…/:ratePlanId` | View the mapping (`404` if none) |
+| `PUT` | `…/:ratePlanId` | Create (as `ACTIVE`) or replace `externalRatePlanId` / `externalRatePlanName`; an existing mapping keeps its status |
+| `POST` | `…/:ratePlanId/activate` | Explicitly reactivate a mapping |
+| `POST` | `…/:ratePlanId/deactivate` | Set a mapping `INACTIVE` |
+
+Validation and rules:
+
+- **Body:** `externalRatePlanId` is required, at most 150 characters, non-empty after trimming and free of control characters. `externalRatePlanName` is optional, at most 255 characters and free of control characters (including NUL, tabs and line breaks; ordinary Unicode is allowed); omitting it on `PUT` clears it. Unknown fields return `400`.
+- **Ownership (`404`):** the property, OTA account, room type and rate plan must all belong to the caller's tenant and to the property in the path. Users other than tenant owners and hotel admins must be assigned to the property (`403`).
+- **Applicability (`400`):** the rate plan must apply to the room type. A rate plan whose `roomTypeId` is null applies to every room type; otherwise it must equal the mapped room type. This is the same rule as the rates module.
+- **Prerequisites (`409`):** creating or reactivating a mapping requires an active room type, an active rate plan, an `ACTIVE` property mapping on the account, and an `ACTIVE` room mapping for the account and room type. Updating an existing mapping's external identity does not.
+- **Uniqueness (`409`):** per account, one mapping per (room type, rate plan) pair, and one pair per external rate-plan ID. Both rules include `INACTIVE` mappings, which keep their identifiers. The same MINT rate plan, and the same external rate-plan ID, may be mapped on different OTA accounts. Concurrent duplicate requests resolve to one mapping; the others receive `409` and never a `500`.
+- **Lifecycle:** mappings are never hard-deleted. `PUT` never changes an existing mapping's status, and reactivation only happens through `…/activate`. Other APIs do not cascade status changes into rate-plan mappings.
+- **`syncReadiness` (read-only):** every response includes `{ ready, blockers }`, computed when the response is built. Possible blockers are `MAPPING_INACTIVE`, `MAPPING_INVALID`, `ACCOUNT_NOT_CONNECTED`, `PROPERTY_MAPPING_INACTIVE`, `ROOM_MAPPING_INACTIVE`, `ROOM_TYPE_INACTIVE` and `RATE_PLAN_INACTIVE`. It describes whether a future sync could publish the mapping; no OTA calls are made.
+- **Audit:** `OTA_RATE_PLAN_MAPPING_CREATED`, `_UPDATED`, `_ACTIVATED` and `_DEACTIVATED`, with room type and rate plan codes, the external room and rate-plan IDs, and previous values. Requests that change nothing are not audited. Responses and audit entries never include OTA credentials.
+- **Database integrity** (migration `20261204210000_add_ota_rate_plan_mapping_integrity`): foreign keys bind each mapping to its account's `(tenantId, propertyId)` and require a room mapping with the same `(tenantId, accountId, roomTypeId)`. The existing room type and rate plan keys already cover `(tenantId, propertyId)`.
+- **Future scope (not implemented):** derived rate rules (for example `-10%` of BAR), tax flags and other pricing logic on mappings (SRS #10). Relaxing external rate-plan ID uniqueness requires a separate review against provider documentation.
+
 ---
 
 ## 6. Reservations *(Read/Create/Modify/Cancel Implemented in Phase 7C–7D; Frontend UI Pending)*

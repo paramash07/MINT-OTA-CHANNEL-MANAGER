@@ -702,6 +702,8 @@ model OtaRoomMapping {
   property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
   roomType RoomType          @relation(fields: [tenantId, propertyId, roomTypeId], references: [tenantId, propertyId, id], onDelete: Cascade)
 
+  ratePlanMappings OtaRatePlanMapping[]
+
   @@unique([tenantId, accountId, roomTypeId])
   @@unique([tenantId, accountId, externalRoomId])
   @@index([tenantId, propertyId, status])
@@ -721,11 +723,12 @@ model OtaRatePlanMapping {
   createdAt            DateTime         @default(now()) @db.Timestamptz(6)
   updatedAt            DateTime         @updatedAt @db.Timestamptz(6)
 
-  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
-  property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
-  roomType RoomType          @relation(fields: [tenantId, propertyId, roomTypeId], references: [tenantId, propertyId, id], onDelete: Cascade)
-  ratePlan RatePlan          @relation(fields: [tenantId, propertyId, ratePlanId], references: [tenantId, propertyId, id], onDelete: Cascade)
+  tenant      Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account     OtaChannelAccount @relation(fields: [tenantId, propertyId, accountId], references: [tenantId, propertyId, id], onDelete: Cascade, map: "ota_rate_plan_mappings_account_property_fkey")
+  property    Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  roomType    RoomType          @relation(fields: [tenantId, propertyId, roomTypeId], references: [tenantId, propertyId, id], onDelete: Cascade)
+  ratePlan    RatePlan          @relation(fields: [tenantId, propertyId, ratePlanId], references: [tenantId, propertyId, id], onDelete: Cascade)
+  roomMapping OtaRoomMapping    @relation(fields: [tenantId, accountId, roomTypeId], references: [tenantId, accountId, roomTypeId], onDelete: Cascade, map: "ota_rate_plan_mappings_room_mapping_fkey")
 
   @@unique([tenantId, accountId, roomTypeId, ratePlanId])
   @@unique([tenantId, accountId, externalRatePlanId])
