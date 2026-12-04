@@ -9,7 +9,12 @@ import {
   Matches,
   MaxLength,
 } from 'class-validator';
-import { EXTERNAL_ID_MESSAGE, EXTERNAL_ID_REGEX } from './ota-property-mappings.dto';
+import {
+  EXTERNAL_ID_MESSAGE,
+  EXTERNAL_ID_REGEX,
+  EXTERNAL_NAME_REGEX,
+  externalNameMessage,
+} from './ota-property-mappings.dto';
 
 export class CreateOtaChannelAccountDto {
   @ApiProperty({ enum: OtaChannel })
@@ -27,6 +32,7 @@ export class CreateOtaChannelAccountDto {
   @IsOptional()
   @IsString()
   @MaxLength(255)
+  @Matches(EXTERNAL_NAME_REGEX, { message: externalNameMessage('externalPropertyName') })
   externalPropertyName?: string;
 
   @ApiPropertyOptional()
@@ -47,6 +53,7 @@ export class UpdateOtaChannelAccountDto {
   @IsOptional()
   @IsString()
   @MaxLength(255)
+  @Matches(EXTERNAL_NAME_REGEX, { message: externalNameMessage('externalPropertyName') })
   externalPropertyName?: string;
 }
 

@@ -2,6 +2,8 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
 import {
   EXTERNAL_ID_REGEX,
+  EXTERNAL_NAME_REGEX,
+  externalNameMessage,
   OTA_MAPPING_STATUSES,
   OtaMappingStatusValue,
 } from './ota-property-mappings.dto';
@@ -19,6 +21,7 @@ export class UpsertOtaRoomMappingDto {
   @IsOptional()
   @IsString()
   @MaxLength(255)
+  @Matches(EXTERNAL_NAME_REGEX, { message: externalNameMessage('externalRoomName') })
   externalRoomName?: string;
 }
 

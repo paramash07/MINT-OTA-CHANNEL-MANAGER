@@ -118,6 +118,7 @@ Reads require `ota_mappings:read`; writes require `ota_mappings:write` (separate
 - `PATCH` no longer reactivates an `INACTIVE` mapping; it only changes the external ID/name. Use `.../property-mapping/activate`.
 - Duplicate active external property IDs within the tenant and provider are rejected with `409`. On `POST`, the account is not created (the whole request rolls back).
 - `externalPropertyId` must be non-empty and contain no control characters (`400`). Previously an empty string was silently ignored on `POST`.
+- `externalPropertyName` (here and on the property-mapping `PUT`) may be empty but must not contain control characters, including NUL, tabs and line breaks (`400`). Ordinary Unicode is allowed.
 - `externalPropertyName` without `externalPropertyId` returns `400` on `POST`, and on `PATCH` when the account has no mapping yet. Previously it was silently ignored.
 - Mapping changes are audited as `OTA_PROPERTY_MAPPING_CREATED` / `OTA_PROPERTY_MAPPING_UPDATED`, in addition to `OTA_ACCOUNT_CREATED` / `OTA_ACCOUNT_UPDATED` (which now records `propertyMappingChanged`).
 
@@ -136,7 +137,7 @@ A room mapping links one MINT room type to one external room ID on one OTA chann
 
 Validation and rules:
 
-- **Body:** `externalRoomId` is required, at most 150 characters, non-empty after trimming and free of control characters. `externalRoomName` is optional and at most 255 characters; omitting it on `PUT` clears it. Unknown fields return `400`.
+- **Body:** `externalRoomId` is required, at most 150 characters, non-empty after trimming and free of control characters. `externalRoomName` is optional, at most 255 characters and free of control characters (including NUL, tabs and line breaks; ordinary Unicode is allowed); omitting it on `PUT` clears it. Unknown fields return `400`.
 - **Ownership:** the property, OTA account and room type must all belong to the caller's tenant, and the account and room type must belong to the property in the path (`404` otherwise). Users other than tenant owners and hotel admins must be assigned to the property (`403`).
 - **Preconditions (`409`):** creating or reactivating a mapping requires an active room type and an `ACTIVE` property mapping on the account. Updating an existing mapping's external identity does not.
 - **Uniqueness (`409`):** per account, one mapping per room type, and one room type per external room ID. Both rules include `INACTIVE` mappings: to move an external room ID to another room type, first change the old mapping's ID. The same external room ID may be used on a different account. Concurrent duplicate requests resolve to one mapping; the others get `409`, enforced by database unique constraints.

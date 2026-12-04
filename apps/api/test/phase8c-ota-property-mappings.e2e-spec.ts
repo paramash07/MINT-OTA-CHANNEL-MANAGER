@@ -207,6 +207,8 @@ describe('Phase 8C.1 OTA property mappings (e2e)', () => {
       { externalPropertyId: 'bad\u0007id' },
       { externalPropertyId: 'x'.repeat(151) },
       { externalPropertyId: 'ok', status: 'ACTIVE' },
+      { externalPropertyId: 'bad\u0000id' },
+      { externalPropertyId: 'ok', externalPropertyName: 'bad\u0000name' },
     ]) {
       await http()
         .put(mappingUrl(propertyA1, accountA1))
@@ -214,6 +216,17 @@ describe('Phase 8C.1 OTA property mappings (e2e)', () => {
         .send(body)
         .expect(400);
     }
+    // The OTA account endpoints share the same name rule.
+    await http()
+      .patch(`/api/v1/properties/${propertyA1}/ota/accounts/${accountA1}`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ externalPropertyName: 'bad\u0000name' })
+      .expect(400);
+    await http()
+      .post(`/api/v1/properties/${propertyA1}/ota/accounts`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ providerCode: 'AGODA', externalPropertyId: 'nul-test', externalPropertyName: 'bad\u0000name' })
+      .expect(400);
     await http()
       .get(`/api/v1/properties/${propertyA1}/ota/property-mappings?status=DELETED`)
       .set('Authorization', `Bearer ${tokenA}`)

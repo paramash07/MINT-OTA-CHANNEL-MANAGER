@@ -257,6 +257,8 @@ describe('Phase 8C.2 OTA room mappings (e2e)', () => {
       { externalRoomId: 'x'.repeat(151) },
       { externalRoomId: 'ok', status: 'ACTIVE' },
       { externalRoomId: 'ok', externalRoomName: 'n'.repeat(256) },
+      { externalRoomId: 'bad\u0000id' },
+      { externalRoomId: 'ok', externalRoomName: 'bad\u0000name' },
     ]) {
       await put(tokenA, propertyA1, accountA1, rt.STD, body).expect(400);
     }
