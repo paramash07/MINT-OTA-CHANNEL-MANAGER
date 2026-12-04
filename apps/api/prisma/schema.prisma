@@ -698,7 +698,7 @@ model OtaRoomMapping {
   updatedAt        DateTime         @updatedAt @db.Timestamptz(6)
 
   tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
+  account  OtaChannelAccount @relation(fields: [tenantId, propertyId, accountId], references: [tenantId, propertyId, id], onDelete: Cascade, map: "ota_room_mappings_account_property_fkey")
   property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
   roomType RoomType          @relation(fields: [tenantId, propertyId, roomTypeId], references: [tenantId, propertyId, id], onDelete: Cascade)
 

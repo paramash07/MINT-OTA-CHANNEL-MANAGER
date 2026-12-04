@@ -121,6 +121,29 @@ Reads require `ota_mappings:read`; writes require `ota_mappings:write` (separate
 - `externalPropertyName` without `externalPropertyId` returns `400` on `POST`, and on `PATCH` when the account has no mapping yet. Previously it was silently ignored.
 - Mapping changes are audited as `OTA_PROPERTY_MAPPING_CREATED` / `OTA_PROPERTY_MAPPING_UPDATED`, in addition to `OTA_ACCOUNT_CREATED` / `OTA_ACCOUNT_UPDATED` (which now records `propertyMappingChanged`).
 
+### Phase 8C.2 Room Mapping APIs
+
+A room mapping links one MINT room type to one external room ID on one OTA channel account. Reads require `ota_mappings:read`; every write requires `ota_mappings:write` (checked by the route guard and again in the service). No other API, including the OTA account endpoints, can create or change room mappings.
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/properties/:propertyId/ota/room-mappings?status=&accountId=&roomTypeId=` | List the property's room mappings across accounts, with optional filters |
+| `GET` | `/properties/:propertyId/ota/accounts/:accountId/room-mappings?status=&roomTypeId=` | List one account's room mappings |
+| `GET` | `/properties/:propertyId/ota/accounts/:accountId/room-mappings/:roomTypeId` | View the room type's mapping on the account (`404` if none) |
+| `PUT` | `/properties/:propertyId/ota/accounts/:accountId/room-mappings/:roomTypeId` | Create (as `ACTIVE`) or replace `externalRoomId` / `externalRoomName`; an existing mapping keeps its status |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/room-mappings/:roomTypeId/activate` | Explicitly reactivate a mapping |
+| `POST` | `/properties/:propertyId/ota/accounts/:accountId/room-mappings/:roomTypeId/deactivate` | Set a mapping `INACTIVE` |
+
+Validation and rules:
+
+- **Body:** `externalRoomId` is required, at most 150 characters, non-empty after trimming and free of control characters. `externalRoomName` is optional and at most 255 characters; omitting it on `PUT` clears it. Unknown fields return `400`.
+- **Ownership:** the property, OTA account and room type must all belong to the caller's tenant, and the account and room type must belong to the property in the path (`404` otherwise). Users other than tenant owners and hotel admins must be assigned to the property (`403`).
+- **Preconditions (`409`):** creating or reactivating a mapping requires an active room type and an `ACTIVE` property mapping on the account. Updating an existing mapping's external identity does not.
+- **Uniqueness (`409`):** per account, one mapping per room type, and one room type per external room ID. Both rules include `INACTIVE` mappings: to move an external room ID to another room type, first change the old mapping's ID. The same external room ID may be used on a different account. Concurrent duplicate requests resolve to one mapping; the others get `409`, enforced by database unique constraints.
+- **Lifecycle:** mappings are never hard-deleted. `PUT` never changes an existing mapping's status, and reactivation only happens through `.../activate`. Deactivating a room type or the property mapping does not change existing room-mapping statuses.
+- **Audit:** `OTA_ROOM_MAPPING_CREATED`, `_UPDATED`, `_ACTIVATED` and `_DEACTIVATED`, with room type, external IDs and previous values; requests that change nothing are not audited. Responses and audit entries never include OTA credentials.
+- **Database integrity:** foreign keys bind each mapping to `(tenantId, propertyId)` of its OTA account and of its room type (migration `20261204200000_add_ota_room_mapping_account_integrity`).
+
 ---
 
 ## 6. Reservations *(Read/Create/Modify/Cancel Implemented in Phase 7C–7D; Frontend UI Pending)*

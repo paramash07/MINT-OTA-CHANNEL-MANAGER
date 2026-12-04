@@ -30,6 +30,7 @@
 | 8A | OTA database and architecture foundation | Completed | Provider catalog, tenant channel accounts, property/room/rate mappings, sync job/history and webhook event schemas; no adapters, credentials, queues or webhooks implemented |
 | 8B | Secure OTA account and credentials foundation | Completed | AES-256-GCM credential storage, key versions/rotation, tenant-scoped OTA account APIs and audit logging; BullMQ workers, provider adapters and webhooks remain pending |
 | 8C.1 | OTA property mapping APIs | Completed | `ota_mappings:read`/`write` permissions, property-mapping list/get/upsert/activate/deactivate APIs, tenant-scoped duplicate prevention, audit logging; migration `20261204100000_add_ota_property_mapping_account_integrity` binds mappings to an account of the same property. Room and rate-plan mapping APIs remain pending (8C.2/8C.3) |
+| 8C.2 | OTA room mapping APIs | Completed | Room-mapping list (property/account)/get/upsert/activate/deactivate APIs under `ota_mappings:read`/`write`; tenant/property/account/room-type ownership checks; requires an active room type and `ACTIVE` property mapping to create or reactivate; per-account duplicate prevention backed by unique constraints (concurrency-safe); no hard deletes or silent reactivation; audit logging. Migration `20261204200000_add_ota_room_mapping_account_integrity` binds room mappings to an account of the same property. Rate-plan mapping APIs remain pending (8C.3) |
 | 9 | Revenue management | Pending | Pickup/occupancy signals, competitor analysis, recommendation engine |
 | 10 | Pricing approval | Pending | Manager review, edit, bulk approve/reject, audit history |
 | 11 | Reporting | Pending | Revenue, ADR, RevPAR, channel mix, sync logs |
@@ -48,7 +49,7 @@
 | 5 | Room type management | Completed (Phase 4) | Room type CRUD, unique code per property, occupancy bounds, UI |
 | 6 | Centralized inventory | Completed (Phase 5) | `InventoryDay`, `FOR UPDATE` locking, idempotency keys, `/inventory` UI |
 | 7 | OTA account management | Foundation Complete (Phase 8A) | Tenant/property/provider account schema complete; encrypted credentials and live connection setup remain Phase 8B |
-| 8 | OTA room mapping | Foundation Complete (Phase 8A) | Mapping schema complete; mapping UI and adapter mapping workflows remain Phase 8B |
+| 8 | OTA room mapping | API Complete (Phase 8C.2) | Mapping schema and secured management APIs complete; mapping UI and adapter mapping workflows remain pending |
 | 9 | Rate plan mapping | Foundation Complete (Phase 8A) | Mapping schema complete; mapping UI and OTA publishing remain Phase 8B |
 | 10 | Rate management | Completed (Phase 6) | `RatePlan`, `RateDay`, `RateAuditLog`, optimistic concurrency, `/rates` calendar UI |
 | 11 | Reservation synchronization | In Progress (Phase 7 Direct Lifecycle Complete) | Direct reservation backend & `/reservations` frontend UI complete; Phase 8 OTA webhook ingestion pending |
