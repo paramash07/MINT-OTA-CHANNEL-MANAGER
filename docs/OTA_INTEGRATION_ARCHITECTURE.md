@@ -108,9 +108,9 @@ The database therefore rejects cross-tenant account and mapping relations even i
 - Webhook events use `(tenantId, accountId, externalEventId)` uniqueness.
 - Sync history records attempts uniquely by `(tenantId, jobId, attemptCount)`.
 
-## 7. Credential Security Design (Phase 8B, Not Implemented)
+## 7. Credential Security Design (Phase 8B, Implemented — see §9)
 
-Credentials must remain outside frontend models and API responses. A later credential migration will add encrypted credential fields to `OtaChannelAccount` or a dedicated credential-secret relation, with the following design:
+Credentials must remain outside frontend models and API responses. Phase 8B (migration `20261203212000_add_ota_credentials`) added the encrypted credential fields to `OtaChannelAccount` following this design:
 
 1. `ENCRYPTION_MASTER_KEY` is loaded only from environment configuration and never hardcoded or committed.
 2. The master key is decoded as a 32-byte key and validated before use.
@@ -122,7 +122,7 @@ Credentials must remain outside frontend models and API responses. A later crede
 8. API responses expose connection status and masked metadata only.
 9. Health, worker and adapter code decrypt credentials only in memory at the time of execution.
 
-The current `ENCRYPTION_MASTER_KEY` validation has a development fallback and accepts a key as short as 16 characters. Phase 8B will remove that fallback in production: `NODE_ENV=production` will require a valid base64-encoded 32-byte key, reject weak placeholders, and fail startup instead of using or emitting credentials with an invalid key. Local development may retain an explicit generated key only.
+`ENCRYPTION_MASTER_KEY` validation has no development fallback. In every environment, startup fails unless the key is the canonical base64 encoding of exactly 32 bytes and contains no placeholder words (`replace`, `placeholder`, `example`, `weak`). Each `ENCRYPTION_PREVIOUS_KEYS_JSON` entry must also be a base64-encoded 32-byte key under a positive integer version.
 
 ## 8. Provider-Independent Adapter Architecture (Deferred Implementation)
 
@@ -141,7 +141,7 @@ Separate responsibilities will remain:
 9. Connection health: adapter test plus account status/error code updates.
 10. Synchronization history: redacted attempt and outcome audit trail.
 
-The following remain outside Phase 8A: real provider implementations, HTTP adapter clients, queue workers, scheduler, webhook endpoints, credential encryption/decryption and synchronization UI.
+The following remain outside Phase 8A: real provider implementations, HTTP adapter clients, queue workers, scheduler, webhook endpoints, credential encryption/decryption (since delivered in Phase 8B) and synchronization UI.
 
 ## 9. Phase 8B Secure Account Foundation (Implemented)
 
@@ -157,4 +157,14 @@ Phase 8B adds encrypted credential storage and tenant-scoped channel-account API
 - Owner, hotel admin and property manager roles may manage accounts. Staff and viewers have read access only.
 - API responses never include ciphertext, nonce, authentication tag or key-version secret metadata.
 - Audit logs record account lifecycle operations but omit credential values and encrypted blobs.
+
+## 10. Phase 8D Channel Management & Mapping UI (Implemented)
+
+Phase 8D adds the `/channels` page in `apps/web` on top of the Phase 8B and 8C.1–8C.3 endpoints. It adds no backend, schema, adapter, queue or webhook code.
+
+- **Status wording:** account status `CONNECTED` is shown as "Account enabled", with "Connection not verified" and "Synchronization not started" unless the backend returns real `lastHealthCheckAt` / `lastSuccessfulSyncAt` values. No endpoint sets those values yet, and the UI never simulates them. Rotation is described as re-encryption only.
+- **Credentials:** entered as generic key/value fields, because providers have no credential schema in MINT; requirements depend on each provider's authorized integration specification. Values are write-only password inputs held only in component memory, cleared after a successful save, on cancel and on unmount, never displayed, logged or written to browser storage.
+- **Authorization:** controls are gated separately by `ota_accounts:*` and `ota_mappings:*`, but the backend remains the authority. The UI reports `401`, `403`, `404`, `409` and validation errors and keeps the user's input on failure.
+- **Property scope:** only properties returned by `/properties` for the authenticated user can be selected. Changing property resets all account and mapping state and ignores late responses for the previous property.
+- **Readiness:** `syncReadiness` is displayed as returned by the backend. "Mapping complete" means eligible for future synchronization; nothing is sent to an OTA.
 

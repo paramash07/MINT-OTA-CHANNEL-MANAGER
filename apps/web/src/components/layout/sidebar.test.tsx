@@ -30,7 +30,28 @@ describe('Sidebar', () => {
     expect(screen.getByText('MINT')).toBeTruthy();
     expect(screen.getByText('OTA Channel Manager')).toBeTruthy();
     expect(screen.getByText('Settings')).toBeTruthy();
+    expect(screen.getByText('OTA Channels')).toBeTruthy();
     expect(screen.queryByText('Master Admin')).toBeNull();
+  });
+
+  it('shows OTA Channels only to roles with ota_accounts:read', () => {
+    mockUseAuth.mockReturnValue({
+      user: {
+        id: 'u3',
+        tenantId: null,
+        email: 'admin@mint.test',
+        fullName: 'Platform Admin',
+        role: UserRole.MINT_MASTER_ADMIN,
+        propertyIds: [],
+      },
+    });
+
+    render(<Sidebar open={true} onClose={() => {}} />);
+
+    expect(screen.queryByText('OTA Channels')).toBeNull();
+    expect(MINT_NAV_ITEMS.find((item) => item.href === '/channels')?.requiredPermission).toBe(
+      'ota_accounts:read',
+    );
   });
 
   it('hides Settings for STAFF role and does not include Phase 2 PMS items', () => {

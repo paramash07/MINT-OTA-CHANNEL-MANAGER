@@ -37,7 +37,7 @@ export const MINT_NAV_ITEMS: NavItem[] = [
   { label: 'Rates & Plans', href: '/rates', icon: Tag },
   { label: 'Pricing Approval', href: '/approvals', icon: CheckSquare },
   { label: 'Reservations', href: '/reservations', icon: Hotel },
-  { label: 'OTA Channels', href: '/channels', icon: Globe },
+  { label: 'OTA Channels', href: '/channels', icon: Globe, requiredPermission: Permission.OTA_ACCOUNTS_READ },
   { label: 'Sync Logs', href: '/sync-logs', icon: RefreshCw },
   { label: 'Revenue Reports', href: '/reports', icon: BarChart3 },
   { label: 'Subscription', href: '/subscription', icon: CreditCard, requiredPermission: Permission.SUBSCRIPTION_READ },

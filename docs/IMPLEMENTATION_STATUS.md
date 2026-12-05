@@ -1,8 +1,8 @@
 # MINT – Implementation Status Tracker
 
-**Last Updated**: 2026-12-03  
-**Current Phase**: Phase 8A – OTA Database and Architecture Foundation (Completed)  
-**Next Milestone**: Phase 8B – OTA Integration Implementation
+**Last Updated**: 2026-12-04  
+**Current Phase**: Phase 8 – OTA Integration Framework (8A, 8B, 8C.1–8C.3, 8D Completed)  
+**Next Milestone**: Not yet defined. Remaining Phase 8 scope: `OtaChannelAdapter` contract and provider adapters, BullMQ queues/workers, webhook ingestion, connection testing, synchronization and sync logs
 
 ---
 
@@ -32,6 +32,7 @@
 | 8C.1 | OTA property mapping APIs | Completed | `ota_mappings:read`/`write` permissions, property-mapping list/get/upsert/activate/deactivate APIs, tenant-scoped duplicate prevention, audit logging; migration `20261204100000_add_ota_property_mapping_account_integrity` binds mappings to an account of the same property. Room and rate-plan mapping APIs remain pending (8C.2/8C.3) |
 | 8C.2 | OTA room mapping APIs | Completed | Room-mapping list (property/account)/get/upsert/activate/deactivate APIs under `ota_mappings:read`/`write`; tenant/property/account/room-type ownership checks; requires an active room type and `ACTIVE` property mapping to create or reactivate; per-account duplicate prevention backed by unique constraints (concurrency-safe); no hard deletes or silent reactivation; audit logging. Migration `20261204200000_add_ota_room_mapping_account_integrity` binds room mappings to an account of the same property. Rate-plan mapping APIs remain pending (8C.3) |
 | 8C.3 | OTA rate-plan mapping APIs | Completed | Rate-plan mapping list (property/account)/get/upsert/activate/deactivate APIs, nested under room mappings and guarded by `ota_mappings:read`/`write` in both controller and service; tenant/property/account/room-type/rate-plan ownership checks; rate-plan applicability (null `roomTypeId` applies to all room types); requires active room type, rate plan, `ACTIVE` property mapping and `ACTIVE` room mapping to create or reactivate; per-account duplicate prevention (inactive mappings keep their identifiers) backed by unique constraints, so races resolve to 409; read-only `syncReadiness` blockers; no cascading status changes; audit logging. Migration `20261204210000_add_ota_rate_plan_mapping_integrity` binds mappings to an account of the same property and to an existing room mapping. Derived rate rules and tax/meal-plan flags are future scope |
+| 8D | OTA channel management & mapping UI | Completed | Frontend-only `/channels` UI over the existing 8B/8C APIs (no backend, schema or migration changes): provider catalog, per-property accounts, account creation, write-only credential entry/replacement (generic key/value fields, never displayed, stored only in component memory), encryption rotation, enable/disable/disconnect with confirmations, property/room/rate-plan mapping management and backend `syncReadiness` blockers. `CONNECTED` is shown as "Account enabled" with "Connection not verified" / "Synchronization not started"; no simulated health or sync data. Separate `ota_accounts:*` and `ota_mappings:*` gating; 401/403/404/409/400 handling that keeps form input. Tests: `@mint/web` 39/39 (32 new), `@mint/api` unit 149/149, `@mint/shared` 7/7; workspace typecheck, lint and build pass. No adapters, queues, webhooks, connection testing or synchronization |
 | 9 | Revenue management | Pending | Pickup/occupancy signals, competitor analysis, recommendation engine |
 | 10 | Pricing approval | Pending | Manager review, edit, bulk approve/reject, audit history |
 | 11 | Reporting | Pending | Revenue, ADR, RevPAR, channel mix, sync logs |
@@ -49,9 +50,9 @@
 | 4 | Multi-property management | Completed (Phase 4) | Paginated/filtered property CRUD, `UserPropertyAccess`, frontend pages |
 | 5 | Room type management | Completed (Phase 4) | Room type CRUD, unique code per property, occupancy bounds, UI |
 | 6 | Centralized inventory | Completed (Phase 5) | `InventoryDay`, `FOR UPDATE` locking, idempotency keys, `/inventory` UI |
-| 7 | OTA account management | Foundation Complete (Phase 8A) | Tenant/property/provider account schema complete; encrypted credentials and live connection setup remain Phase 8B |
-| 8 | OTA room mapping | API Complete (Phase 8C.2) | Mapping schema and secured management APIs complete; mapping UI and adapter mapping workflows remain pending |
-| 9 | Rate plan mapping | API Complete (Phase 8C.3) | Mapping schema and secured management APIs complete, with read-only `syncReadiness`; mapping UI, OTA publishing, derived rate rules and tax/meal-plan flags remain pending |
+| 7 | OTA account management | API Complete (Phase 8A–8B) | Account schema (8A), AES-256-GCM credential storage, rotation and account lifecycle APIs (8B) complete; `/channels` management UI complete (Phase 8D); provider connection testing remains pending |
+| 8 | OTA room mapping | API Complete (Phase 8C.2) | Mapping schema, secured management APIs and mapping UI (Phase 8D) complete; adapter mapping workflows remain pending |
+| 9 | Rate plan mapping | API Complete (Phase 8C.3) | Mapping schema and secured management APIs complete, with read-only `syncReadiness`; mapping UI complete (Phase 8D); OTA publishing, derived rate rules and tax/meal-plan flags remain pending |
 | 10 | Rate management | Completed (Phase 6) | `RatePlan`, `RateDay`, `RateAuditLog`, optimistic concurrency, `/rates` calendar UI |
 | 11 | Reservation synchronization | In Progress (Phase 7 Direct Lifecycle Complete) | Direct reservation backend & `/reservations` frontend UI complete; Phase 8 OTA webhook ingestion pending |
 | 12 | Pricing recommendation engine | Pending | Phase 9 (needs historical/inventory baseline) |
@@ -59,7 +60,7 @@
 | 14 | Competitor rate analysis | Pending | Manual entry for initial release (approved decision) |
 | 15 | Revenue reporting | Pending | Phase 11 |
 | 16 | User and role management | Completed (Phase 3) | Tenant-scoped user creation, RBAC & `UserPropertyAccess` management |
-| 17 | Notifications | Pending | Phase 7 |
+| 17 | Notifications | Pending | Not delivered in Phase 7; not yet scheduled |
 | 18 | Synchronization logs | Pending | Phase 8 |
 | 19 | Subscription management | Foundation Complete (Phase 4) | `SubscriptionPlan` & `TenantSubscription` + plan limit enforcement (Razorpay billing deferred) |
 

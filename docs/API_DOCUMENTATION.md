@@ -73,14 +73,14 @@
 
 ## 5. OTA Connections, Mappings & Sync Logs
 
+OTA channel accounts, credentials and mappings are served under `/properties/:propertyId/ota` (Phase 8B and 8C.1–8C.3 sections below). The earlier planned `/properties/:propertyId/ota-connections/...` routes were never implemented and have been replaced by those endpoints.
+
+**Planned (not implemented):** connection testing, synchronization and sync logs. No endpoint currently contacts an OTA provider.
+
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/properties/:propertyId/ota-connections` | List configured OTA channels & health |
-| `POST` | `/properties/:propertyId/ota-connections` | Save encrypted OTA credentials & test connectivity |
-| `POST` | `/properties/:propertyId/ota-connections/:connId/mappings/rooms` | Map MINT room types to OTA room IDs |
-| `POST` | `/properties/:propertyId/ota-connections/:connId/mappings/rates` | Map MINT rate plans to OTA rate plan IDs |
-| `POST` | `/properties/:propertyId/ota-connections/:connId/full-sync` | Trigger manual full inventory & rate push |
-| `GET` | `/properties/:propertyId/sync-logs` | Query outbound/inbound sync logs with filters |
+| `POST` | *(planned, path to be defined)* | Trigger manual full inventory & rate push for an OTA account |
+| `GET` | *(planned, path to be defined)* | Query outbound/inbound sync logs with filters |
 
 ### Phase 8B Channel Account APIs
 
@@ -97,6 +97,12 @@
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/activate` | Activate an account with stored credentials |
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/deactivate` | Disable an account |
 | `POST` | `/properties/:propertyId/ota/accounts/:accountId/disconnect` | Revoke credentials and disconnect an account |
+
+- **Permissions:** reads require `ota_accounts:read`; writes require `ota_accounts:write`. Sending property-mapping fields additionally requires `ota_mappings:write`.
+- **Responses** contain provider, status, `credentialsConfigured`, credential updated/revoked timestamps, `lastHealthCheckAt`, `lastSuccessfulSyncAt`, `lastErrorCode` and active property mappings. They never contain credential values, ciphertext, nonce, authentication tag or key version.
+- **Activation does not contact the OTA.** `activate` (and `active` with `true`) only checks that credentials are stored and not revoked, then sets status `CONNECTED`; otherwise it returns `400`. No provider connection test is performed, and `lastHealthCheckAt` / `lastSuccessfulSyncAt` are not set by any current endpoint.
+- **Rotation does not contact the OTA.** `credentials/rotate` decrypts the stored credentials and re-encrypts them with the active key version (`400` if none are stored). It does not test, renew or change the credentials with the provider.
+- **Duplicates:** one account per provider and property (`409`).
 
 ### Phase 8C.1 Property Mapping APIs
 
@@ -175,7 +181,7 @@ Validation and rules:
 
 ---
 
-## 6. Reservations *(Read/Create/Modify/Cancel Implemented in Phase 7C–7D; Frontend UI Pending)*
+## 6. Reservations *(Read/Create/Modify/Cancel Implemented in Phase 7C–7D; Frontend UI Implemented in Phase 7E)*
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
@@ -185,7 +191,7 @@ Validation and rules:
 | `POST` | `/properties/:propertyId/reservations` | *(Phase 7C)* Create `DIRECT` reservation with atomic inventory allocation, `RateDay` / `defaultBaseRate` snapshot, and `idempotency-key` (`RESERVATIONS_WRITE`) |
 | `PATCH` | `/properties/:propertyId/reservations/:reservationId` | *(Phase 7D)* Modify reservation dates, rooms, or guest details with net-delta inventory adjustment, `expectedVersion`, and `idempotency-key` (`RESERVATIONS_WRITE`) |
 | `POST` | `/properties/:propertyId/reservations/:reservationId/cancel` | *(Phase 7D)* Cancel reservation, restore inventory atomically, require `expectedVersion` and `idempotency-key` (`RESERVATIONS_WRITE`) |
-| `POST` | `/webhooks/ota/:channel` | *(Phase 8)* Inbound OTA webhook receiver |
+| `POST` | `/webhooks/ota/:channel` | *(Phase 8, planned — not implemented)* Inbound OTA webhook receiver |
 
 ---
 
