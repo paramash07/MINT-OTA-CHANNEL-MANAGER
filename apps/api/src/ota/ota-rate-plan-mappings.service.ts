@@ -15,6 +15,7 @@ import {
   OtaRatePlanMappingQueryDto,
   UpsertOtaRatePlanMappingDto,
 } from './dto/ota-rate-plan-mappings.dto';
+import { computeSyncReadiness } from './sync-readiness';
 
 const RELATED_RECORDS_INCLUDE = {
   roomType: { select: { id: true, code: true, name: true, isActive: true } },
@@ -53,14 +54,8 @@ type RatePlanMappingWithRelations = Prisma.OtaRatePlanMappingGetPayload<{
   include: ReturnType<typeof ratePlanMappingInclude>;
 }>;
 
-export type SyncReadinessBlocker =
-  | 'MAPPING_INACTIVE'
-  | 'MAPPING_INVALID'
-  | 'ACCOUNT_NOT_CONNECTED'
-  | 'PROPERTY_MAPPING_INACTIVE'
-  | 'ROOM_MAPPING_INACTIVE'
-  | 'ROOM_TYPE_INACTIVE'
-  | 'RATE_PLAN_INACTIVE';
+// Re-exported for existing importers; the rule itself lives in ./sync-readiness.
+export type { SyncReadinessBlocker } from './sync-readiness';
 
 export const EXTERNAL_RATE_PLAN_TAKEN_MESSAGE =
   'This external rate plan ID is already used by another rate-plan mapping on this OTA account (including inactive mappings)';
@@ -538,17 +533,14 @@ export class OtaRatePlanMappingsService {
    * lifecycle changes are not cascaded into mapping status; they surface here instead.
    */
   private syncReadiness(mapping: RatePlanMappingWithRelations) {
-    const blockers: SyncReadinessBlocker[] = [];
-    if (mapping.status === 'INACTIVE') blockers.push('MAPPING_INACTIVE');
-    if (mapping.status === 'INVALID') blockers.push('MAPPING_INVALID');
-    if (mapping.account.status !== 'CONNECTED') blockers.push('ACCOUNT_NOT_CONNECTED');
-    if (mapping.account.propertyMappings[0]?.status !== 'ACTIVE') {
-      blockers.push('PROPERTY_MAPPING_INACTIVE');
-    }
-    if (mapping.roomMapping.status !== 'ACTIVE') blockers.push('ROOM_MAPPING_INACTIVE');
-    if (!mapping.roomType.isActive) blockers.push('ROOM_TYPE_INACTIVE');
-    if (!mapping.ratePlan.isActive) blockers.push('RATE_PLAN_INACTIVE');
-    return { ready: blockers.length === 0, blockers };
+    return computeSyncReadiness({
+      mappingStatus: mapping.status,
+      accountStatus: mapping.account.status,
+      propertyMappingStatus: mapping.account.propertyMappings[0]?.status,
+      roomMappingStatus: mapping.roomMapping.status,
+      roomTypeActive: mapping.roomType.isActive,
+      ratePlanActive: mapping.ratePlan.isActive,
+    });
   }
 
   private toSafeMapping(mapping: RatePlanMappingWithRelations) {

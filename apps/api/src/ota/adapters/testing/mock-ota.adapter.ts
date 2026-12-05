@@ -1,0 +1,164 @@
+// TEST-ONLY. Excluded from the production build (tsconfig.build.json) and refused by
+// OtaAdapterRegistry unless `allowTestOnlyAdapters` is set, which only tests do.
+// Everything it returns is simulated: it never contacts a provider and its results
+// must never be presented as real provider responses.
+
+import { OtaProviderCode } from '@prisma/client';
+import {
+  ADAPTER_DESCRIPTOR_SCHEMA_VERSION,
+  AdapterContext,
+  AdapterDescriptor,
+  CapabilityImplementations,
+  CapabilityName,
+  ConnectivityRoute,
+  OtaChannelAdapter,
+} from '../core/ota-channel-adapter';
+import { OtaAdapterError, OtaAdapterErrorCategory } from '../core/ota-adapter-error';
+import {
+  AvailabilityUpdate,
+  ConnectionTestResult,
+  PushResult,
+  RateUpdate,
+  ReservationPullResult,
+} from '../core/normalized-types';
+
+/** Scripted behaviour for the next call of a capability. */
+export type MockBehaviour =
+  | { kind: 'SUCCESS' }
+  /** Indexes listed here are rejected; the rest accepted. */
+  | { kind: 'PARTIAL'; rejectIndexes: number[] }
+  | { kind: 'FAIL'; category: OtaAdapterErrorCategory; code?: string; retryAfterMs?: number }
+  /** Throws a non-adapter error, to exercise classification. */
+  | { kind: 'THROW_UNEXPECTED' };
+
+/** What the mock recorded about a call: identifiers and counts only, never values. */
+export interface MockCallRecord {
+  capability: CapabilityName;
+  tenantId: string;
+  propertyId: string;
+  accountId: string;
+  itemCount: number;
+}
+
+export interface MockOtaAdapterOptions {
+  adapterId?: string;
+  providers?: OtaProviderCode[];
+  route?: ConnectivityRoute;
+  partnerKey?: string | null;
+  /** Capabilities to expose; defaults to connection test + availability + rates + reservation pull. */
+  capabilities?: CapabilityName[];
+}
+
+const DEFAULT_CAPABILITIES: CapabilityName[] = ['connectionTest', 'availabilityPush', 'ratePush', 'reservationPull'];
+
+export class MockOtaAdapter implements OtaChannelAdapter {
+  readonly descriptor: AdapterDescriptor;
+  readonly capabilities: Readonly<Partial<CapabilityImplementations>>;
+  readonly calls: MockCallRecord[] = [];
+  private readonly scripts = new Map<CapabilityName, MockBehaviour[]>();
+
+  constructor(options: MockOtaAdapterOptions = {}) {
+    const route = options.route ?? 'DIRECT';
+    const enabled = options.capabilities ?? DEFAULT_CAPABILITIES;
+    this.descriptor = {
+      descriptorSchemaVersion: ADAPTER_DESCRIPTOR_SCHEMA_VERSION,
+      adapterId: options.adapterId ?? 'mock.test',
+      adapterVersion: '0.0.0',
+      route,
+      partnerKey: options.partnerKey ?? (route === 'DIRECT' ? null : 'mock-partner'),
+      providers: options.providers ?? [OtaProviderCode.BOOKING_COM],
+      displayName: 'Mock OTA adapter (simulated, test-only)',
+      integrationStatus: 'TEST_ONLY',
+      capabilities: Object.fromEntries(enabled.map((c) => [c, {}])),
+      allowedHosts: [],
+      notes: 'Simulated responses for automated tests. Never a real provider response.',
+    };
+
+    const all: CapabilityImplementations = {
+      connectionTest: {
+        testConnection: async (ctx) => this.connection(ctx),
+      },
+      availabilityPush: {
+        pushAvailability: async (ctx, updates) => this.push('availabilityPush', ctx, updates),
+      },
+      ratePush: {
+        pushRates: async (ctx, updates) => this.push('ratePush', ctx, updates),
+      },
+      reservationPull: {
+        pullReservations: async (ctx) => this.pull(ctx),
+      },
+      webhookIngest: {
+        verifyWebhook: async () => false,
+        parseWebhook: async () => [],
+      },
+      catalogFetch: {
+        fetchCatalog: async (ctx) => {
+          this.record('catalogFetch', ctx, 0);
+          this.next('catalogFetch');
+          return { externalPropertyId: ctx.externalPropertyId, rooms: [] };
+        },
+      },
+    };
+    this.capabilities = Object.fromEntries(enabled.map((c) => [c, all[c]])) as Partial<CapabilityImplementations>;
+  }
+
+  /** Queue behaviours for the next calls of a capability (default: SUCCESS). */
+  script(capability: CapabilityName, ...behaviours: MockBehaviour[]): this {
+    this.scripts.set(capability, [...(this.scripts.get(capability) ?? []), ...behaviours]);
+    return this;
+  }
+
+  private next(capability: CapabilityName): MockBehaviour {
+    const behaviour = this.scripts.get(capability)?.shift() ?? { kind: 'SUCCESS' };
+    if (behaviour.kind === 'FAIL') {
+      throw new OtaAdapterError(behaviour.category, `Simulated ${behaviour.category} failure`, {
+        code: behaviour.code ?? `MOCK_${behaviour.category}`,
+        retryAfterMs: behaviour.retryAfterMs,
+      });
+    }
+    if (behaviour.kind === 'THROW_UNEXPECTED') {
+      throw new Error('Simulated unexpected failure');
+    }
+    return behaviour;
+  }
+
+  private record(capability: CapabilityName, ctx: AdapterContext, itemCount: number) {
+    this.calls.push({
+      capability,
+      tenantId: ctx.tenantId,
+      propertyId: ctx.propertyId,
+      accountId: ctx.accountId,
+      itemCount,
+    });
+  }
+
+  private async connection(ctx: AdapterContext): Promise<ConnectionTestResult> {
+    this.record('connectionTest', ctx, 0);
+    this.next('connectionTest');
+    return { outcome: 'OK', checkedAt: new Date(), providerReference: 'SIMULATED' };
+  }
+
+  private async push(
+    capability: 'availabilityPush' | 'ratePush',
+    ctx: AdapterContext,
+    updates: readonly (AvailabilityUpdate | RateUpdate)[],
+  ): Promise<PushResult> {
+    this.record(capability, ctx, updates.length);
+    const behaviour = this.next(capability);
+    const rejected = new Set(behaviour.kind === 'PARTIAL' ? behaviour.rejectIndexes : []);
+    return {
+      providerReference: 'SIMULATED',
+      items: updates.map((_, index) =>
+        rejected.has(index)
+          ? { index, outcome: 'REJECTED' as const, errorCode: 'MOCK_ITEM_REJECTED' }
+          : { index, outcome: 'ACCEPTED' as const },
+      ),
+    };
+  }
+
+  private async pull(ctx: AdapterContext): Promise<ReservationPullResult> {
+    this.record('reservationPull', ctx, 0);
+    this.next('reservationPull');
+    return { events: [] };
+  }
+}

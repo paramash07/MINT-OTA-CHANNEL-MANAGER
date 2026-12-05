@@ -26,6 +26,8 @@
 
 ## 3. Common Adapter Interface (`OtaChannelAdapter`)
 
+> **Superseded by the Phase 8E capability-based contract (§11).** OTAs do not share identical capabilities, so the implemented interface declares capabilities per adapter instead of requiring every method below. The original planning sketch is kept for reference:
+
 ```typescript
 export interface OtaChannelAdapter {
   readonly channel: OtaChannel;
@@ -124,7 +126,7 @@ Credentials must remain outside frontend models and API responses. Phase 8B (mig
 
 `ENCRYPTION_MASTER_KEY` validation has no development fallback. In every environment, startup fails unless the key is the canonical base64 encoding of exactly 32 bytes and contains no placeholder words (`replace`, `placeholder`, `example`, `weak`). Each `ENCRYPTION_PREVIOUS_KEYS_JSON` entry must also be a base64-encoded 32-byte key under a positive integer version.
 
-## 8. Provider-Independent Adapter Architecture (Deferred Implementation)
+## 8. Provider-Independent Adapter Architecture (Framework Implemented in Phase 8E — see §11)
 
 The provider catalog and channel account records provide the boundary for a future `OtaChannelAdapter` contract. Core inventory, rate and reservation services must depend on normalized DTOs and not provider-specific XML/JSON or SDK types.
 
@@ -168,3 +170,85 @@ Phase 8D adds the `/channels` page in `apps/web` on top of the Phase 8B and 8C.1
 - **Property scope:** only properties returned by `/properties` for the authenticated user can be selected. Changing property resets all account and mapping state and ignores late responses for the previous property.
 - **Readiness:** `syncReadiness` is displayed as returned by the backend. "Mapping complete" means eligible for future synchronization; nothing is sent to an OTA.
 
+
+## 11. Phase 8E OTA Provider Adapter Framework (Implemented)
+
+Phase 8E is a proposed subphase under roadmap Phase 8. It adds the provider-independent adapter framework in `apps/api/src/ota/adapters/` and supporting services in `apps/api/src/ota/`. It makes **no live OTA calls**, adds **no HTTP endpoints, queues, workers, webhooks or migrations**, and does not change any Phase 8A–8D API or UI behavior.
+
+### Hybrid connectivity
+
+An adapter's descriptor declares its route: `DIRECT` (one OTA's own authorized API) or `CONNECTIVITY_PARTNER` (an authorized partner that may serve several OTAs, identified by `partnerKey`). Several adapters may serve the same OTA. The registry resolves by adapter id, or by provider when exactly one adapter serves it; ambiguous resolution fails with `OTA_ADAPTER_AMBIGUOUS`. Shared business logic (resolver, recorder, retry policy) never depends on the route. Storing a per-account route choice is not part of 8E and will need a schema change when the first real alternative route exists.
+
+### Capability-based contract and versioned descriptors
+
+- `OtaChannelAdapter` = `descriptor` + `capabilities`. Capabilities: `connectionTest`, `availabilityPush`, `ratePush`, `reservationPull`, `webhookIngest`, `catalogFetch`. An adapter implements only what it declares; `registry.requireCapability()` throws `UNSUPPORTED` (`OTA_CAPABILITY_NOT_SUPPORTED`) otherwise.
+- `AdapterDescriptor` carries `descriptorSchemaVersion`, `adapterId`, semantic `adapterVersion`, route, `partnerKey`, served providers, `integrationStatus` (`NOT_IMPLEMENTED | SANDBOX_ONLY | CERTIFIED | TEST_ONLY`), per-capability declarations (e.g. accepted restrictions, batch size), exact `allowedHosts` and provenance notes. Capabilities are defined in code descriptors; the `ota_providers.capabilities` column is left unused.
+- The registry validates every descriptor at startup (ids, versions, route rules, declared = implemented capabilities, hosts) and **refuses `TEST_ONLY` adapters** unless a test constructs it with `allowTestOnlyAdapters`.
+
+### Provider placeholders
+
+Booking.com, Agoda, MakeMyTrip, Goibibo, Expedia and Airbnb each have a separate adapter folder under `adapters/providers/`. All six are `NOT_IMPLEMENTED`: no capabilities, no hosts, no endpoints, no authentication scheme and no credential field names, because no authorized provider specification has been supplied. Every capability request fails as unsupported; none can report success.
+
+### Normalized data
+
+`AvailabilityUpdate` (full state per external room and property-local date: available rooms, stop-sell, min/max stay; CTA/CTD are not modelled in MINT), `RateUpdate` (decimal-string amount and currency, no conversion), `PushResult` (per-item accepted/rejected), `ConnectionTestResult`, `NormalizedReservationEvent` (parse-only shape for proposed Phase 8G) and catalog types. Provider wire formats never leave a provider folder.
+
+### Errors and retries
+
+`OtaAdapterError` categories: `AUTH`, `PERMISSION`, `VALIDATION`, `MAPPING`, `RATE_LIMITED`, `TRANSIENT`, `UNAVAILABLE`, `TIMEOUT`, `UNSUPPORTED`, `NOT_CONFIGURED`, `UNKNOWN`. Codes are sanitized to ≤100 characters; messages have control characters, e-mail addresses and long digit runs removed and are capped at 1000 characters. Unexpected errors are wrapped without their message. `decideRetry` implements §5: backoff 5s, 30s, 2m, 10m, 30m; provider `Retry-After` honoured up to 1 hour; permanent categories fail immediately (`FAILED`); exhausted retryable failures are `DEAD_LETTERED`.
+
+### Credential access boundary
+
+`OtaCredentialAccessService.openCredentials({ tenantId, propertyId, accountId })` loads the account by all three ids together and releases credentials only when the tenant is not `SUSPENDED` (`OTA_TENANT_SUSPENDED`), the property is active (`OTA_PROPERTY_INACTIVE`), the account is `CONNECTED` and credentials are stored and not revoked. It decrypts per call (nothing is cached) and returns a `CredentialHandle`. The handle keeps values in a private field, renders as `[REDACTED]` in JSON, inspection and strings, and exposes single values only (`getString`/`get`). **Disposal is the caller's responsibility:** nothing disposes a handle automatically, so callers must call `dispose()` (in a `finally`) when the attempt ends. Decryption failures are reported as `OTA_CREDENTIALS_UNREADABLE` without detail. No HTTP path calls this service in 8E.
+
+### HTTP transport and host allowlist
+
+Adapters use an injected `OtaHttpTransport`, never `fetch` directly. A network-capable transport can only be built as `GuardedHttpTransport` around a low-level `OtaRawHttpConnector`, and the guard itself enforces:
+
+- **Host:** exact HTTPS origin allowlist (no wildcards, IP literals or user-info); a `Host` header override is refused.
+- **Deadline:** one guard-owned timer covers connect, headers and body (default 15 s, max 60 s). On expiry the connector's `AbortSignal` is aborted and the call rejects with `OTA_REQUEST_TIMEOUT` even if the connector ignores the signal. Caller aborts are propagated (`OTA_REQUEST_ABORTED`).
+- **Redirects:** the connector is asked for `redirect: 'manual'`; any 3xx response, or a response the connector reports as `redirected`, is refused (`OTA_REDIRECT_REFUSED`).
+- **Size:** a declared `Content-Length` over the cap is refused before reading; the body is consumed as a stream and reading stops as soon as the cap (default 5 MB) is exceeded (`OTA_RESPONSE_TOO_LARGE`).
+- **Configuration:** `defaultTimeoutMs` (1–60 000), `maxResponseBytes` (1–20 MB) and per-request `timeoutMs` (positive, finite) are validated.
+
+These checks are verified with in-memory connectors only. Two properties depend on a future real connector honouring its contract: that it actually issues manual-redirect requests, and that it stops network I/O when its signal is aborted (the guard returns on time either way). The only implementation shipped is `NoNetworkHttpTransport`, which refuses every request (`OTA_NETWORK_DISABLED`) both as a transport and as a connector.
+
+### Mapping resolver
+
+`OtaMappingResolverService` converts MINT records into normalized updates for one account, scoped by tenant, property and account. Every call re-reads state; nothing is cached. It requires a non-suspended tenant (`TENANT_SUSPENDED`), an active property (`PROPERTY_INACTIVE`), an enabled account and an `ACTIVE` property mapping, uses only `ACTIVE` room mappings on active room types, and uses the shared `computeSyncReadiness` rule (extracted unchanged from Phase 8C.3 into `ota/sync-readiness.ts`) for rate-plan mappings. It also re-checks that each mapped rate plan still applies to its room type (a non-null `roomTypeId` must match), reporting `RATE_PLAN_NOT_APPLICABLE`; this resolver-only blocker is not added to the 8C.3 API's `syncReadiness`, whose behavior is unchanged. Unmapped, inactive or invalid items and inactive rate days are skipped and reported. Date ranges are limited to 366 days.
+
+**Pricing approval check — limitation.** Rate updates require a `RatePushIntent`: `RATE_CALENDAR`, or `PRICING_RECOMMENDATION` with `approvalStatus: 'APPROVED'`; anything else is refused before any data is read. This check **only validates the intent supplied by the caller**. It does **not** verify a stored approval record (none exists before Phase 10), so an untrusted caller could fabricate it, and it does not bind recorded jobs or direct adapter calls (`pushRates`). It is a placeholder, not an enforced approval gate. Verification of an actual stored approval must be implemented before Phase 8F enables any rate synchronization (see the Phase 8F requirements below).
+
+### Sync recorder, idempotency and redaction
+
+`OtaSyncRecorderService` uses the Phase 8A tables without schema changes:
+
+- `recordJob` checks that the account belongs to the tenant and property, that the tenant is not suspended and the property is active, and that `maxAttempts` is an integer from 1 to 10. It hashes the canonical payload (SHA-256) and derives a content key `"ota:v2:" + sha256(tenant, account, direction, entity type, scope, payload hash)`. The payload itself is never stored.
+- **Idempotency:** identical content is a duplicate only while a job for it is active (`QUEUED` or `RUNNING`); that job is returned with `duplicate: true`. After a terminal outcome (`SUCCEEDED`, `FAILED`, `CANCELLED`, `DEAD_LETTERED`) the same content is recorded as a new job, so a value changed back (4500 → 5000 → 4500) or a fixed failure is never blocked. Each row stores `contentKey + ":g" + generation`. Concurrent identical calls compute the same generation; the existing unique `(tenantId, idempotencyKey)` index admits exactly one and the others re-read and return it.
+- `startAttempt` atomically claims a `QUEUED` job (`RUNNING`, attempt +1); concurrent claims admit one. It does not yet check `nextAttemptAt` or apply a lease (Phase 8F requirements).
+- `completeAttempt` writes one immutable `ota_sync_history` row per attempt and moves the job to `SUCCEEDED`, back to `QUEUED` with backoff, `FAILED` or `DEAD_LETTERED`. Push results with rejected items are a permanent failure (`OTA_ITEMS_REJECTED`).
+- `payloadSummaryJson` holds only a whitelisted summary: kind, counts, date bounds, up to 50 external room/rate-plan ids, currencies and accepted/rejected/skipped counts — **no rate amounts, credentials, guest data or provider bodies**.
+- The recorder never updates `lastHealthCheckAt`, `lastSuccessfulSyncAt`, `lastErrorCode` or account status.
+
+### Test-only mock adapter
+
+`adapters/testing/` contains `MockOtaAdapter` (scriptable success, partial rejection, classified failures, unexpected throws) and the reusable adapter contract suite. The folder is excluded from the production build (`tsconfig.build.json`), production code is tested not to import it, and the registry refuses `TEST_ONLY` adapters outside tests. All mock results are simulated and are never real provider responses.
+
+### Remaining Phase 8 work (proposed subphases)
+
+- **8F** — BullMQ outbound sync queues and workers (Redis job data limited to ids), triggers from inventory/rate changes, per-account serialization (BullMQ groups are a Pro feature; the open-source alternative must be chosen). 8F must satisfy the mandatory requirements below.
+- **8G** — webhook receivers and reservation polling/ingestion.
+- **8H** — connection testing, sync-log and health APIs/UI.
+- **Later** — real adapters per provider or connectivity partner, only from authorized specifications and sandbox access, plus per-account route selection.
+
+### Mandatory requirements before Phase 8F enables synchronization
+
+These are not implemented in 8E and are preconditions for any 8F queue or worker:
+
+1. **Stored pricing approval:** before every rate push, verify an actual stored approval record (tenant, property, room type, rate plan, date and approved amount) instead of a caller-supplied status, re-check it inside the worker immediately before `pushRates`, and make the intent part of every rate job.
+2. **Trusted tenant scope:** derive `tenantId`/`propertyId`/`accountId` only from the authenticated request context or from the stored `ota_sync_jobs` row — never from request bodies or queue payloads.
+3. **Backoff on claim:** `startAttempt` (or the worker's selection) must only claim jobs whose `nextAttemptAt` is due.
+4. **Crash recovery:** jobs left `RUNNING` by a crashed worker must be recovered through a safe lease (lease owner and expiry, guarded re-queue that cannot double-run an attempt).
+5. **Attempt limits:** validate attempt limits wherever jobs are created or claimed (`recordJob` already enforces 1–10).
+6. **Sandbox isolation:** `SANDBOX_ONLY` adapters must be unusable against production accounts (environment and account-level gating).
+7. **Credential disposal:** every worker path that opens credentials must dispose the handle in a `finally` block.
