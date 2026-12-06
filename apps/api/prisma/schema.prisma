@@ -752,6 +752,10 @@ model OtaSyncJob {
   nextAttemptAt  DateTime?         @db.Timestamptz(6)
   lastAttemptAt  DateTime?         @db.Timestamptz(6)
   lastErrorCode  String?           @db.VarChar(100)
+  rangeStart     DateTime?         @db.Date
+  rangeEnd       DateTime?         @db.Date
+  leaseExpiresAt DateTime?         @db.Timestamptz(6)
+  leaseOwner     String?           @db.VarChar(100)
   createdAt      DateTime          @default(now()) @db.Timestamptz(6)
   updatedAt      DateTime          @updatedAt @db.Timestamptz(6)
 
@@ -764,6 +768,8 @@ model OtaSyncJob {
   @@unique([tenantId, id])
   @@index([tenantId, accountId, status, nextAttemptAt])
   @@index([tenantId, propertyId, createdAt])
+  @@index([status, nextAttemptAt])
+  @@index([status, leaseExpiresAt])
   @@map("ota_sync_jobs")
 }
 

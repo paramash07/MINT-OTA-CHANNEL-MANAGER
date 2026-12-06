@@ -6,6 +6,8 @@
     "build": "nest build",
     "dev": "nest start --watch",
     "start:prod": "node dist/main",
+    "worker:dev": "nest start --entryFile ota-worker --watch",
+    "worker:prod": "node dist/ota-worker",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint \"src/**/*.ts\" \"test/**/*.ts\"",
     "test": "jest",
