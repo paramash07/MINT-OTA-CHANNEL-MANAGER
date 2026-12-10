@@ -50,6 +50,20 @@ All inventory mutations execute inside `prisma.$transaction`:
 
 ---
 
+## OTA staff reservation inventory (Phase 8G.2)
+
+OTA-originated staff modifications reconcile demand per room type and night. After locking all affected room nights, the service compares each reserved count with DIRECT room quantities plus ACTIVE OTA allocation quantities. This covers newly initialized destination nights and existing nights. Each room-bearing OTA reservation must have an ACTIVE episode matching its demand on every affected night, including nights with zero allocated rooms. Calendar blocks remain in the separate blocked count. A missing or inconsistent record returns HTTP 409 with `error: OTA_ALLOCATION_INCONSISTENT`. All writes roll back with the transaction.
+
+The check compares each episode with its reservation demand and compares their allocated quantities with the day total. Structurally valid allocation errors that offset each other can satisfy both checks. Detecting those errors would require an independently recorded, per-reservation history of inventory holds that a future reconciliation process can compare against the allocation ledger.
+
+For a changed combination, the allocated quantity is the lesser of the new demand and the sum of the prior hold and current availability. The shortfall remains in the allocation ledger. The engine applies only the net held-quantity change to reserved and available counts. Unchanged demand retains its allocation episode. Cancellation sets demand to zero and releases only the quantity held in the ACTIVE episode. The reservation's `hasOverbooking` flag reflects the remaining ACTIVE shortfalls.
+
+The write sequence is property authorization, idempotency claim or replay, the reservation row lock and `expectedVersion` check, then inventory day locks ordered by room type ID and date. Only new inventory combinations can initialize missing days. Inventory adjustments, allocation episode transitions, the reservation change, its audit and processed reservation event, and the cached response all share one transaction. Staff event IDs use the `staff:<reservationId>:<version>` format.
+
+The Phase 8G.2 migration creates and verifies the partial unique index `reservation_inventory_allocations_active_key` on `(reservationId, roomTypeId, inventoryDate) WHERE status = 'ACTIVE'` before dropping the Phase 8G.1 all-status index. Prisma cannot express the partial-index predicate in this project's schema. PostgreSQL enforces the rule and permits multiple RELEASED episodes for each combination.
+
+---
+
 ## 4. Outbound Sync Fan-Out
 
 Whenever `availableCount` or `stopSell` changes for a `(propertyId, roomTypeId, dateRange)`:

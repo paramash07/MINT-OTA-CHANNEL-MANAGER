@@ -5,7 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, ReservationAllocationStatus } from '@prisma/client';
 import { InventoryDayItem, UserRole } from '@mint/shared';
 import { randomUUID } from 'crypto';
 import { AuditService } from '../audit/audit.service';
@@ -572,6 +572,197 @@ export class InventoryService {
     }
   }
 
+  /**
+   * Reconciles an OTA reservation while the caller holds its reservation row lock.
+   * Old room quantities describe demand. Only ACTIVE ledger quantities describe holds.
+   */
+  async reconcileOtaReservationInTx(
+    tx: Prisma.TransactionClient,
+    scope: { tenantId: string; propertyId: string; reservationId: string },
+    previousStays: InventoryStayAllocation[],
+    nextStays: InventoryStayAllocation[],
+  ): Promise<{ hasOverbooking: boolean; releasedRoomNights: number }> {
+    const inconsistent = () => new ConflictException({
+      error: 'OTA_ALLOCATION_INCONSISTENT',
+      message: 'Existing OTA inventory allocations could not be verified',
+    });
+    const keyFor = (roomTypeId: string, date: string) => `${roomTypeId}:${date}`;
+    let previousPairs: AggregatedStayPair[];
+    try {
+      previousPairs = previousStays.length ? this.prepareStayPairs(previousStays) : [];
+    } catch (error) {
+      if (error instanceof BadRequestException) throw inconsistent();
+      throw error;
+    }
+    const nextPairs = nextStays.length ? this.prepareStayPairs(nextStays) : [];
+    const active = await tx.reservationInventoryAllocation.findMany({
+      where: { ...scope, status: ReservationAllocationStatus.ACTIVE },
+    });
+    const activeByKey = new Map(active.map((row) => [
+      keyFor(row.roomTypeId, row.inventoryDate.toISOString().slice(0, 10)),
+      row,
+    ]));
+    if (active.length !== previousPairs.length || activeByKey.size !== active.length) {
+      throw inconsistent();
+    }
+
+    const previousKeys = new Set<string>();
+    for (const pair of previousPairs) {
+      const key = keyFor(pair.roomTypeId, pair.inventoryDate);
+      previousKeys.add(key);
+      const row = activeByKey.get(key);
+      if (!row || row.requestedQty !== pair.quantity || row.releasedAt !== null ||
+          row.allocatedQty < 0 || row.overbookedQty < 0 ||
+          row.allocatedQty + row.overbookedQty !== row.requestedQty) {
+        throw inconsistent();
+      }
+    }
+
+    const nextByKey = new Map(nextPairs.map((pair) => [keyFor(pair.roomTypeId, pair.inventoryDate), pair]));
+    const pairs = [
+      ...previousPairs,
+      ...nextPairs.filter((pair) => !previousKeys.has(keyFor(pair.roomTypeId, pair.inventoryDate))),
+    ].sort((a, b) => a.roomTypeId.localeCompare(b.roomTypeId) || a.inventoryDate.localeCompare(b.inventoryDate));
+
+    if (!pairs.length) return { hasOverbooking: false, releasedRoomNights: 0 };
+
+    const inventoryByKey = await this.lockStayRowsInTx(tx, pairs, previousKeys);
+    const inventoryIds = pairs.map((pair) => {
+      const row = inventoryByKey.get(keyFor(pair.roomTypeId, pair.inventoryDate));
+      if (!row) throw inconsistent();
+      return row.id;
+    });
+    const mismatches = await this.findInconsistentReservedInventoryTx(tx, scope, inventoryIds);
+    if (mismatches.length) throw inconsistent();
+
+    const releaseIds: string[] = [];
+    const episodes: Prisma.ReservationInventoryAllocationCreateManyInput[] = [];
+    const deltas: { row: LockedInventoryRow; delta: number }[] = [];
+    let hasOverbooking = false;
+    let releasedRoomNights = 0;
+
+    for (const pair of pairs) {
+      const key = keyFor(pair.roomTypeId, pair.inventoryDate);
+      const old = activeByKey.get(key);
+      const requestedQty = nextByKey.get(key)?.quantity ?? 0;
+      if (old && old.requestedQty === requestedQty) {
+        hasOverbooking ||= old.overbookedQty > 0;
+        continue;
+      }
+
+      const row = inventoryByKey.get(key);
+      if (!row) throw inconsistent();
+
+      const previousAllocated = old?.allocatedQty ?? 0;
+      const allocatedQty = Math.min(requestedQty, previousAllocated + row.availableRooms);
+      const overbookedQty = requestedQty - allocatedQty;
+      const delta = allocatedQty - previousAllocated;
+      if (delta) deltas.push({ row, delta });
+      if (old) releaseIds.push(old.id);
+      if (delta < 0) releasedRoomNights -= delta;
+
+      if (requestedQty > 0) {
+        hasOverbooking ||= overbookedQty > 0;
+        episodes.push({
+          ...scope,
+          roomTypeId: pair.roomTypeId,
+          inventoryDate: this.parseUtcDate(pair.inventoryDate),
+          requestedQty,
+          allocatedQty,
+          overbookedQty,
+        });
+      }
+    }
+
+    for (const { row, delta } of deltas) {
+      await tx.inventoryDay.update({
+        where: { id: row.id },
+        data: {
+          reservedRooms: row.reservedRooms + delta,
+          availableRooms: row.availableRooms - delta,
+          version: { increment: 1 },
+        },
+      });
+    }
+
+    if (releaseIds.length) {
+      const released = await tx.reservationInventoryAllocation.updateMany({
+        where: { ...scope, id: { in: releaseIds }, status: ReservationAllocationStatus.ACTIVE },
+        data: { status: ReservationAllocationStatus.RELEASED, releasedAt: new Date() },
+      });
+      if (released.count !== releaseIds.length) throw inconsistent();
+    }
+    if (episodes.length) {
+      await tx.reservationInventoryAllocation.createMany({ data: episodes });
+    }
+
+    return { hasOverbooking, releasedRoomNights };
+  }
+
+  // Reconcile committed holds after locking the inventory days. Calendar blocks are accounted
+  // for separately in availableRooms. A full join detects missing and unexpected OTA episodes.
+  private findInconsistentReservedInventoryTx(
+    tx: Prisma.TransactionClient,
+    scope: { tenantId: string; propertyId: string },
+    inventoryIds: string[],
+  ): Promise<{ id: string }[]> {
+    const ids = Prisma.join(inventoryIds.map((id) => Prisma.sql`${id}::uuid`));
+    return tx.$queryRaw<{ id: string }[]>`
+      WITH affected_days AS (
+        SELECT "id", "tenantId", "propertyId", "roomTypeId", "inventoryDate", "reservedRooms"
+        FROM "inventory_days"
+        WHERE "tenantId" = ${scope.tenantId}::uuid
+          AND "propertyId" = ${scope.propertyId}::uuid
+          AND "id" IN (${ids})
+      ), room_demand AS (
+        SELECT day."id" AS "dayId", reservation."id" AS "reservationId", reservation."source",
+               SUM(room."quantity") AS "requestedQty", BOOL_AND(room."quantity" > 0) AS valid
+        FROM affected_days AS day
+        JOIN "reservation_rooms" AS room
+          ON room."tenantId" = day."tenantId" AND room."roomTypeId" = day."roomTypeId"
+        JOIN "reservations" AS reservation
+          ON reservation."id" = room."reservationId"
+          AND reservation."tenantId" = day."tenantId"
+          AND reservation."propertyId" = day."propertyId"
+        WHERE day."inventoryDate" >= reservation."checkInDate"
+          AND day."inventoryDate" < reservation."checkOutDate"
+          AND reservation."status" <> 'CANCELLED'
+          AND (reservation."source" <> 'DIRECT' OR reservation."status" IN ('CONFIRMED', 'MODIFIED'))
+        GROUP BY day."id", reservation."id", reservation."source"
+      ), active_allocations AS (
+        SELECT day."id" AS "dayId", allocation."reservationId", allocation."requestedQty",
+               allocation."allocatedQty", allocation."overbookedQty", allocation."releasedAt"
+        FROM affected_days AS day
+        JOIN "reservation_inventory_allocations" AS allocation
+          ON allocation."tenantId" = day."tenantId"
+          AND allocation."propertyId" = day."propertyId"
+          AND allocation."roomTypeId" = day."roomTypeId"
+          AND allocation."inventoryDate" = day."inventoryDate"
+        WHERE allocation."status" = 'ACTIVE'
+      ), expected_holds AS (
+        SELECT "dayId", "requestedQty" AS quantity, valid
+        FROM room_demand WHERE "source" = 'DIRECT'
+        UNION ALL
+        SELECT COALESCE(demand."dayId", allocation."dayId"), allocation."allocatedQty",
+               demand."reservationId" IS NOT NULL AND allocation."reservationId" IS NOT NULL
+                 AND demand.valid AND demand."requestedQty" = allocation."requestedQty"
+                 AND allocation."releasedAt" IS NULL
+                 AND allocation."allocatedQty" >= 0 AND allocation."overbookedQty" >= 0
+                 AND allocation."allocatedQty" + allocation."overbookedQty" = allocation."requestedQty"
+        FROM (SELECT * FROM room_demand WHERE "source" <> 'DIRECT') AS demand
+        FULL JOIN active_allocations AS allocation
+          ON allocation."dayId" = demand."dayId"
+          AND allocation."reservationId" = demand."reservationId"
+      )
+      SELECT day."id"
+      FROM affected_days AS day
+      LEFT JOIN expected_holds AS holds ON holds."dayId" = day."id"
+      GROUP BY day."id", day."reservedRooms"
+      HAVING day."reservedRooms" <> COALESCE(SUM(holds.quantity), 0)
+        OR BOOL_OR(holds.valid IS FALSE)
+    `;
+  }
+
   prepareStayPairs(allocations: InventoryStayAllocation[]): AggregatedStayPair[] {
     if (!allocations || allocations.length === 0) {
       throw new BadRequestException('At least one inventory allocation is required');
@@ -631,6 +822,7 @@ export class InventoryService {
   private async lockStayRowsInTx(
     tx: Prisma.TransactionClient,
     pairs: AggregatedStayPair[],
+    existingOnlyKeys: ReadonlySet<string> = new Set(),
   ): Promise<Map<string, LockedInventoryRow>> {
     // Verify unique (tenantId, propertyId, roomTypeId) ownership inside caller's tx
     const roomTypeMap = new Map<string, { tenantId: string; propertyId: string; totalPhysicalRooms: number }>();
@@ -658,8 +850,10 @@ export class InventoryService {
       }
     }
 
-    // Initialize missing dates in deterministic sorted order
+    // Initialize missing dates in deterministic sorted order. Existing OTA holds
+    // must be checked against the inventory rows already present in the database.
     for (const pair of pairs) {
+      if (existingOnlyKeys.has(`${pair.roomTypeId}:${pair.inventoryDate}`)) continue;
       const rt = roomTypeMap.get(`${pair.tenantId}:${pair.propertyId}:${pair.roomTypeId}`)!;
       await tx.$executeRaw`
         INSERT INTO "inventory_days" (

@@ -5,7 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type Reservation } from '@prisma/client';
 import {
   NightlyRateSnapshot,
   PaginatedResponse,
@@ -224,6 +224,7 @@ export class ReservationsService {
 
     return this.prisma.$transaction(
       async (tx) => {
+        const property = await this.assertPropertyAccessTx(tx, tenant, propertyId);
         if (trimmedIdemKey) {
           const replay = await this.claimOrReplayIdempotency(
             tx,
@@ -236,8 +237,6 @@ export class ReservationsService {
             return replay;
           }
         }
-
-        const property = await this.assertPropertyAccessTx(tx, tenant, propertyId);
 
         let totalAmountDecimal = new Prisma.Decimal(0);
         let totalRoomQuantity = 0;
@@ -404,6 +403,7 @@ export class ReservationsService {
 
     return this.prisma.$transaction(
       async (tx) => {
+        const property = await this.assertPropertyAccessTx(tx, tenant, propertyId);
         const replay = await this.claimOrReplayIdempotency(
           tx,
           tenant.tenantId,
@@ -415,7 +415,6 @@ export class ReservationsService {
           return replay;
         }
 
-        const property = await this.assertPropertyAccessTx(tx, tenant, propertyId);
         const existing = await this.lockReservationTx(tx, tenant.tenantId, property.id, reservationId);
 
         if (existing.status === ReservationStatus.CANCELLED) {
@@ -541,11 +540,18 @@ export class ReservationsService {
           quantity: r.quantity,
         }));
 
-        await this.inventoryService.applyReservationNetDeltaInTx(
-          tx,
-          oldAllocations,
-          newAllocations,
-        );
+        const isOta = existing.source !== ReservationSource.DIRECT;
+        const otaInventory = isOta
+          ? await this.inventoryService.reconcileOtaReservationInTx(
+              tx,
+              { tenantId: tenant.tenantId, propertyId: property.id, reservationId: existing.id },
+              oldAllocations,
+              newAllocations,
+            )
+          : undefined;
+        if (!isOta) {
+          await this.inventoryService.applyReservationNetDeltaInTx(tx, oldAllocations, newAllocations);
+        }
 
         await tx.reservationRoom.deleteMany({
           where: { reservationId: existing.id, tenantId: tenant.tenantId },
@@ -587,6 +593,7 @@ export class ReservationsService {
             ...(dto.specialRequests !== undefined
               ? { specialRequests: dto.specialRequests.trim() || null }
               : {}),
+            ...(otaInventory && { hasOverbooking: otaInventory.hasOverbooking }),
             version: { increment: 1 },
           },
         });
@@ -615,7 +622,10 @@ export class ReservationsService {
           },
         });
 
-        const detail = this.toDetail(updatedReservation, updatedRooms, []);
+        const events = isOta
+          ? [await this.recordStaffEventTx(tx, updatedReservation, ReservationEventType.MODIFY, requestHash)]
+          : [];
+        const detail = this.toDetail(updatedReservation, updatedRooms, events);
 
         await tx.reservationIdempotencyKey.update({
           where: {
@@ -655,6 +665,7 @@ export class ReservationsService {
 
     return this.prisma.$transaction(
       async (tx) => {
+        const property = await this.assertPropertyAccessTx(tx, tenant, propertyId);
         const replay = await this.claimOrReplayIdempotency(
           tx,
           tenant.tenantId,
@@ -666,7 +677,6 @@ export class ReservationsService {
           return replay;
         }
 
-        const property = await this.assertPropertyAccessTx(tx, tenant, propertyId);
         const existing = await this.lockReservationTx(tx, tenant.tenantId, property.id, reservationId);
 
         if (existing.status === ReservationStatus.CANCELLED) {
@@ -686,17 +696,26 @@ export class ReservationsService {
         const checkInStr = existing.checkInDate.toISOString().slice(0, 10);
         const checkOutStr = existing.checkOutDate.toISOString().slice(0, 10);
 
-        await this.inventoryService.releaseInventoryInTx(
-          tx,
-          rooms.map((r) => ({
-            tenantId: tenant.tenantId,
-            propertyId: property.id,
-            roomTypeId: r.roomTypeId,
-            checkInDate: checkInStr,
-            checkOutDate: checkOutStr,
-            quantity: r.quantity,
-          })),
-        );
+        const previousStays = rooms.map((r) => ({
+          tenantId: tenant.tenantId,
+          propertyId: property.id,
+          roomTypeId: r.roomTypeId,
+          checkInDate: checkInStr,
+          checkOutDate: checkOutStr,
+          quantity: r.quantity,
+        }));
+        const isOta = existing.source !== ReservationSource.DIRECT;
+        const otaInventory = isOta
+          ? await this.inventoryService.reconcileOtaReservationInTx(
+              tx,
+              { tenantId: tenant.tenantId, propertyId: property.id, reservationId: existing.id },
+              previousStays,
+              [],
+            )
+          : undefined;
+        if (!isOta) {
+          await this.inventoryService.releaseInventoryInTx(tx, previousStays);
+        }
 
         const cancelled = await tx.reservation.update({
           where: { id: existing.id },
@@ -704,6 +723,7 @@ export class ReservationsService {
             status: ReservationStatus.CANCELLED,
             cancelledAt: new Date(),
             cancellationReason: dto.cancellationReason?.trim() || null,
+            ...(otaInventory && { hasOverbooking: otaInventory.hasOverbooking }),
             version: { increment: 1 },
           },
         });
@@ -719,14 +739,19 @@ export class ReservationsService {
               reservationCode: existing.reservationCode,
               propertyId: property.id,
               cancellationReason: cancelled.cancellationReason,
-              releasedRoomQty: rooms.reduce((s, r) => s + r.quantity, 0),
+              ...(otaInventory
+                ? { releasedRoomNights: otaInventory.releasedRoomNights }
+                : { releasedRoomQty: rooms.reduce((s, r) => s + r.quantity, 0) }),
               nights: existing.nights,
             } as Prisma.InputJsonValue,
             ipAddress: ipAddress ?? null,
           },
         });
 
-        const detail = this.toDetail(cancelled, rooms, []);
+        const events = isOta
+          ? [await this.recordStaffEventTx(tx, cancelled, ReservationEventType.CANCEL, requestHash)]
+          : [];
+        const detail = this.toDetail(cancelled, rooms, events);
 
         await tx.reservationIdempotencyKey.update({
           where: {
@@ -746,6 +771,26 @@ export class ReservationsService {
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
+  }
+
+  private recordStaffEventTx(
+    tx: Prisma.TransactionClient,
+    reservation: Pick<Reservation, 'id' | 'tenantId' | 'source' | 'version'>,
+    eventType: ReservationEventType,
+    payloadHash: string,
+  ) {
+    return tx.reservationEvent.create({
+      data: {
+        tenantId: reservation.tenantId,
+        reservationId: reservation.id,
+        source: reservation.source,
+        externalEventId: `staff:${reservation.id}:${reservation.version}`,
+        eventType,
+        payloadHash,
+        status: ReservationEventStatus.PROCESSED,
+        processedAt: new Date(),
+      },
+    });
   }
 
   private async lockReservationTx(

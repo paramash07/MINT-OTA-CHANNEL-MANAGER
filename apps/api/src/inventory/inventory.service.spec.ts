@@ -118,3 +118,85 @@ describe('InventoryService.prepareStayPairs', () => {
   });
 });
 
+describe('InventoryService.reconcileOtaReservationInTx', () => {
+  const service = new InventoryService({} as never, {} as never);
+  const scope = { tenantId: 'tenant', propertyId: 'property', reservationId: 'reservation' };
+  const stay = {
+    tenantId: scope.tenantId,
+    propertyId: scope.propertyId,
+    roomTypeId: 'room',
+    checkInDate: '2026-12-10',
+    checkOutDate: '2026-12-11',
+  };
+
+  it.each([
+    { next: 3, allocated: 2, available: 4, nextAllocated: 2, delta: 0, shortfall: true },
+    { next: 5, allocated: 2, available: 1, nextAllocated: 3, delta: 1, shortfall: true },
+    { next: 1, allocated: 2, available: 1, nextAllocated: 1, delta: -1, shortfall: false },
+    { next: 0, allocated: 0, available: 0, nextAllocated: 0, delta: 0, shortfall: false },
+  ])(
+    'reconciles demand 3 -> $next with $allocated held and $available available',
+    async ({ next, allocated, available, nextAllocated, delta, shortfall }) => {
+      const inventoryDate = new Date('2026-12-10T00:00:00Z');
+      const allocation = {
+        id: 'episode', roomTypeId: 'room', inventoryDate, releasedAt: null,
+        requestedQty: 3, allocatedQty: allocated, overbookedQty: 3 - allocated,
+      };
+      const tx = {
+        reservationInventoryAllocation: {
+          findMany: jest.fn().mockResolvedValue([allocation]),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+          createMany: jest.fn(),
+        },
+        roomType: { findFirst: jest.fn().mockResolvedValue({ totalPhysicalRooms: allocated + available }) },
+        inventoryDay: { update: jest.fn() },
+        $queryRaw: jest.fn()
+          .mockResolvedValueOnce([{
+            id: 'inventory', roomTypeId: 'room', inventoryDate, reservedRooms: allocated,
+            availableRooms: available,
+          }])
+          .mockResolvedValueOnce([]),
+        $executeRaw: jest.fn(),
+      };
+
+      const result = await service.reconcileOtaReservationInTx(
+        tx as never, scope, [{ ...stay, quantity: 3 }], next ? [{ ...stay, quantity: next }] : [],
+      );
+
+      expect(result).toEqual({
+        hasOverbooking: shortfall,
+        releasedRoomNights: Math.max(0, -delta),
+      });
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      if (delta) {
+        expect(tx.inventoryDay.update).toHaveBeenCalledWith({
+          where: { id: 'inventory' },
+          data: {
+            reservedRooms: allocated + delta, availableRooms: available - delta,
+            version: { increment: 1 },
+          },
+        });
+      } else {
+        expect(tx.inventoryDay.update).not.toHaveBeenCalled();
+      }
+      if (next === 3) {
+        expect(tx.reservationInventoryAllocation.updateMany).not.toHaveBeenCalled();
+      } else {
+        expect(tx.reservationInventoryAllocation.updateMany).toHaveBeenCalledWith({
+          where: { ...scope, id: { in: ['episode'] }, status: 'ACTIVE' },
+          data: { status: 'RELEASED', releasedAt: expect.any(Date) },
+        });
+      }
+      if (next > 0 && next !== 3) {
+        expect(tx.reservationInventoryAllocation.createMany).toHaveBeenCalledWith({
+          data: [{
+            ...scope, roomTypeId: 'room', inventoryDate, requestedQty: next,
+            allocatedQty: nextAllocated, overbookedQty: next - nextAllocated,
+          }],
+        });
+      } else {
+        expect(tx.reservationInventoryAllocation.createMany).not.toHaveBeenCalled();
+      }
+    },
+  );
+});

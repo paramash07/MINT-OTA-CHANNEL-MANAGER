@@ -70,6 +70,11 @@ enum ReservationEventStatus {
   FAILED
 }
 
+enum ReservationAllocationStatus {
+  ACTIVE
+  RELEASED
+}
+
 enum OtaProviderCode {
   BOOKING_COM
   MAKEMYTRIP
@@ -177,11 +182,12 @@ model Tenant {
   reservationEvents   ReservationEvent[]
   otaChannelAccounts  OtaChannelAccount[]
   otaPropertyMappings OtaPropertyMapping[]
-  otaRoomMappings     OtaRoomMapping[]
-  otaRatePlanMappings OtaRatePlanMapping[]
-  otaSyncJobs         OtaSyncJob[]
-  otaSyncHistory      OtaSyncHistory[]
-  otaWebhookEvents    OtaWebhookEvent[]
+  otaRoomMappings        OtaRoomMapping[]
+  otaRatePlanMappings    OtaRatePlanMapping[]
+  otaSyncJobs                OtaSyncJob[]
+  otaSyncHistory             OtaSyncHistory[]
+  otaWebhookEvents           OtaWebhookEvent[]
+  reservationAllocations     ReservationInventoryAllocation[]
 
   @@index([status])
   @@map("tenants")
@@ -236,11 +242,12 @@ model Property {
   reservations        Reservation[]
   otaChannelAccounts  OtaChannelAccount[]
   otaPropertyMappings OtaPropertyMapping[]
-  otaRoomMappings     OtaRoomMapping[]
-  otaRatePlanMappings OtaRatePlanMapping[]
-  otaSyncJobs         OtaSyncJob[]
-  otaSyncHistory      OtaSyncHistory[]
-  otaWebhookEvents    OtaWebhookEvent[]
+  otaRoomMappings        OtaRoomMapping[]
+  otaRatePlanMappings    OtaRatePlanMapping[]
+  otaSyncJobs                OtaSyncJob[]
+  otaSyncHistory             OtaSyncHistory[]
+  otaWebhookEvents           OtaWebhookEvent[]
+  reservationAllocations     ReservationInventoryAllocation[]
 
   @@unique([tenantId, id])
   @@index([tenantId])
@@ -289,8 +296,9 @@ model RoomType {
   rateDays            RateDay[]
   rateAudits          RateAuditLog[]
   reservationRooms    ReservationRoom[]
-  otaRoomMappings     OtaRoomMapping[]
-  otaRatePlanMappings OtaRatePlanMapping[]
+  otaRoomMappings        OtaRoomMapping[]
+  otaRatePlanMappings    OtaRatePlanMapping[]
+  reservationAllocations ReservationInventoryAllocation[]
 
   @@unique([propertyId, code])
   @@unique([tenantId, propertyId, id])
@@ -533,22 +541,27 @@ model Reservation {
   guestEmail            String?           @db.VarChar(255)
   guestPhone            String?           @db.VarChar(32)
   specialRequests       String?           @db.VarChar(1000)
-  bookedAt              DateTime          @default(now()) @db.Timestamptz(6)
-  cancelledAt           DateTime?         @db.Timestamptz(6)
-  cancellationReason    String?           @db.VarChar(500)
-  version               Int               @default(1)
-  createdAt             DateTime          @default(now()) @db.Timestamptz(6)
-  updatedAt             DateTime          @updatedAt @db.Timestamptz(6)
+  bookedAt                 DateTime          @default(now()) @db.Timestamptz(6)
+  cancelledAt              DateTime?         @db.Timestamptz(6)
+  cancellationReason       String?           @db.VarChar(500)
+  hasOverbooking           Boolean           @default(false)
+  lastExternalEventVersion String?           @db.VarChar(100)
+  version                  Int               @default(1)
+  createdAt                DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt                DateTime          @updatedAt @db.Timestamptz(6)
 
-  tenant           Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  property         Property           @relation(fields: [propertyId], references: [id], onDelete: Cascade)
-  rooms            ReservationRoom[]
-  events           ReservationEvent[]
-  otaWebhookEvents OtaWebhookEvent[]
+  tenant               Tenant                           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property             Property                         @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  rooms                ReservationRoom[]
+  events               ReservationEvent[]
+  otaWebhookEvents     OtaWebhookEvent[]
+  inventoryAllocations ReservationInventoryAllocation[]
 
   @@unique([tenantId, id])
+  @@unique([tenantId, propertyId, id])
   @@index([tenantId, propertyId, checkInDate])
   @@index([tenantId, propertyId, status])
+  @@index([tenantId, propertyId, hasOverbooking])
   @@index([tenantId, source, externalReservationId])
   @@map("reservations")
 }
@@ -611,6 +624,33 @@ model ReservationIdempotencyKey {
   @@unique([tenantId, endpoint, idempotencyKey])
   @@index([createdAt])
   @@map("reservation_idempotency_keys")
+}
+
+model ReservationInventoryAllocation {
+  id            String                      @id @default(uuid()) @db.Uuid
+  tenantId      String                      @db.Uuid
+  propertyId    String                      @db.Uuid
+  reservationId String                      @db.Uuid
+  roomTypeId    String                      @db.Uuid
+  inventoryDate DateTime                    @db.Date
+  requestedQty  Int
+  allocatedQty  Int
+  overbookedQty Int
+  status        ReservationAllocationStatus @default(ACTIVE)
+  releasedAt    DateTime?                   @db.Timestamptz(6)
+  createdAt     DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime                    @updatedAt @db.Timestamptz(6)
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property    Property    @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
+  reservation Reservation @relation(fields: [tenantId, propertyId, reservationId], references: [tenantId, propertyId, id], onDelete: Cascade)
+  roomType    RoomType    @relation(fields: [tenantId, propertyId, roomTypeId], references: [tenantId, propertyId, id], onDelete: Restrict)
+
+  // PostgreSQL enforces one ACTIVE episode via reservation_inventory_allocations_active_key.
+  // Prisma cannot express the partial-index predicate for this project.
+  @@index([tenantId, propertyId, inventoryDate])
+  @@index([tenantId, reservationId, status])
+  @@map("reservation_inventory_allocations")
 }
 
 model OtaProvider {
