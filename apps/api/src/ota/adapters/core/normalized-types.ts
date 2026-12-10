@@ -116,6 +116,13 @@ export interface ReservationPullResult {
   nextCursor?: string;
 }
 
+/** Minimal identity and type extracted from an authenticated reservation webhook. */
+export interface NormalizedWebhookEvent {
+  externalPropertyId: string;
+  externalEventId: string | null;
+  eventType: NormalizedReservationEventType;
+}
+
 export interface WebhookRequest {
   headers: Readonly<Record<string, string>>;
   rawBody: Buffer;

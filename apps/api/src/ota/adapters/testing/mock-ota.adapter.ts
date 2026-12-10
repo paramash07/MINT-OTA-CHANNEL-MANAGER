@@ -3,7 +3,9 @@
 // Everything it returns is simulated: it never contacts a provider and its results
 // must never be presented as real provider responses.
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { OtaProviderCode } from '@prisma/client';
+import { z } from 'zod';
 import {
   ADAPTER_DESCRIPTOR_SCHEMA_VERSION,
   AdapterContext,
@@ -88,8 +90,30 @@ export class MockOtaAdapter implements OtaChannelAdapter {
         pullReservations: async (ctx) => this.pull(ctx),
       },
       webhookIngest: {
-        verifyWebhook: async () => false,
-        parseWebhook: async () => [],
+        verifyWebhook: async (request, credentials) => {
+          const secret = credentials.getString('mockWebhookSecret');
+          const signature = request.headers['x-mock-webhook-signature'];
+          if (!secret || !signature || !/^[a-f0-9]{64}$/.test(signature)) return false;
+          const expected = createHmac('sha256', secret).update(request.rawBody).digest();
+          return timingSafeEqual(expected, Buffer.from(signature, 'hex'));
+        },
+        parseWebhook: async (request) => {
+          const payload: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(request.rawBody));
+          const event = z.object({
+            externalPropertyId: z.string(),
+            externalEventId: z.string().optional(),
+            eventType: z.enum(['NEW', 'MODIFY', 'CANCEL']),
+            provider: z.nativeEnum(OtaProviderCode).optional(),
+          }).parse(payload);
+          if (event.provider && !this.descriptor.providers.includes(event.provider)) {
+            throw new Error('Mock webhook provider mismatch');
+          }
+          return {
+            externalPropertyId: event.externalPropertyId,
+            externalEventId: event.externalEventId ?? null,
+            eventType: event.eventType,
+          };
+        },
       },
       catalogFetch: {
         fetchCatalog: async (ctx) => {

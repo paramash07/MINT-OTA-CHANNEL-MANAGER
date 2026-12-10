@@ -11,6 +11,11 @@ export interface OtaAccountScope {
   accountId: string;
 }
 
+/** The nonce and key version identify the encrypted envelope opened for verification. */
+export interface OtaCredentialRevision {
+  credentialNonce: string;
+  credentialKeyVersion: number;
+}
 /**
  * The only path from stored, encrypted OTA credentials to an adapter (Phase 8E).
  *
@@ -20,8 +25,6 @@ export interface OtaAccountScope {
  *   an enabled (`CONNECTED`) account whose credentials are stored and not revoked.
  * - Decryption happens per call; nothing is cached, logged or returned to controllers.
  *   The result is a redacting `CredentialHandle` the caller must `dispose()`.
- *
- * Nothing in Phase 8E calls this from an HTTP request path.
  */
 @Injectable()
 export class OtaCredentialAccessService {
@@ -30,9 +33,9 @@ export class OtaCredentialAccessService {
     private readonly encryption: CredentialEncryptionService,
   ) {}
 
-  async openCredentials(scope: OtaAccountScope): Promise<CredentialHandle> {
+  async openCredentials(scope: OtaAccountScope, revision?: OtaCredentialRevision): Promise<CredentialHandle> {
     const account = await this.prisma.otaChannelAccount.findFirst({
-      where: { id: scope.accountId, tenantId: scope.tenantId, propertyId: scope.propertyId },
+      where: { id: scope.accountId, tenantId: scope.tenantId, propertyId: scope.propertyId, ...revision },
       select: {
         id: true,
         tenantId: true,

@@ -69,7 +69,7 @@ export interface ClaimOptions {
   now?: Date;
 }
 
-export type ClaimRefusal = 'NOT_FOUND' | 'NOT_QUEUED' | 'NOT_DUE' | 'ATTEMPTS_EXHAUSTED' | 'ACCOUNT_BUSY';
+export type ClaimRefusal = 'NOT_FOUND' | 'NOT_OUTBOUND' | 'NOT_QUEUED' | 'NOT_DUE' | 'ATTEMPTS_EXHAUSTED' | 'ACCOUNT_BUSY';
 
 export type ClaimResult = { claimed: true; job: OtaSyncJob } | { claimed: false; reason: ClaimRefusal };
 
@@ -185,12 +185,12 @@ export class OtaSyncRecorderService {
 
   /**
    * Atomically moves a QUEUED job to RUNNING and increments its attempt count.
-   * Phase 8E primitive, kept unchanged: it takes no lease and does not check
+   * Phase 8E outbound primitive: it takes no lease and does not check
    * `nextAttemptAt`. Phase 8F workers must use `claimJob` instead.
    */
   async startAttempt(tenantId: string, jobId: string): Promise<OtaSyncJob> {
     const claimed = await this.prisma.otaSyncJob.updateMany({
-      where: { id: jobId, tenantId, status: { in: CLAIMABLE } },
+      where: { id: jobId, tenantId, direction: 'OUTBOUND', status: { in: CLAIMABLE } },
       data: { status: 'RUNNING', attemptCount: { increment: 1 }, lastAttemptAt: new Date() },
     });
     if (claimed.count !== 1) throw new OtaSyncRecorderError('OTA_SYNC_JOB_NOT_CLAIMABLE');
@@ -220,6 +220,7 @@ export class OtaSyncRecorderService {
           id: jobId,
           tenantId,
           status: 'RUNNING',
+          direction: 'OUTBOUND',
           ...(fence ? { attemptCount: fence.attemptCount, leaseOwner: fence.leaseOwner } : {}),
         },
       });
@@ -326,6 +327,7 @@ export class OtaSyncRecorderService {
     return this.prisma.$transaction(async (tx) => {
       const job = await tx.otaSyncJob.findUnique({ where: { id: syncJobId } });
       if (!job) return { claimed: false, reason: 'NOT_FOUND' } as const;
+      if (job.direction !== 'OUTBOUND') return { claimed: false, reason: 'NOT_OUTBOUND' } as const;
       if (job.status !== 'QUEUED') return { claimed: false, reason: 'NOT_QUEUED' } as const;
       if (job.nextAttemptAt && job.nextAttemptAt.getTime() > now.getTime()) {
         return { claimed: false, reason: 'NOT_DUE' } as const;
@@ -333,7 +335,7 @@ export class OtaSyncRecorderService {
       if (job.attemptCount >= job.maxAttempts) {
         // Should not happen (the retry policy dead-letters first); never run it again.
         await tx.otaSyncJob.updateMany({
-          where: { id: job.id, tenantId: job.tenantId, status: 'QUEUED', attemptCount: job.attemptCount },
+          where: { id: job.id, tenantId: job.tenantId, direction: 'OUTBOUND', status: 'QUEUED', attemptCount: job.attemptCount },
           data: { status: 'DEAD_LETTERED', nextAttemptAt: null, lastErrorCode: 'OTA_SYNC_ATTEMPTS_EXHAUSTED' },
         });
         return { claimed: false, reason: 'ATTEMPTS_EXHAUSTED' } as const;
@@ -347,12 +349,12 @@ export class OtaSyncRecorderService {
       if (locked.length === 0) return { claimed: false, reason: 'NOT_FOUND' } as const;
 
       const busy = await tx.otaSyncJob.count({
-        where: { tenantId: job.tenantId, accountId: job.accountId, status: 'RUNNING', id: { not: job.id } },
+        where: { tenantId: job.tenantId, accountId: job.accountId, direction: 'OUTBOUND', status: 'RUNNING', id: { not: job.id } },
       });
       if (busy > 0) return { claimed: false, reason: 'ACCOUNT_BUSY' } as const;
 
       const claimed = await tx.otaSyncJob.updateMany({
-        where: { id: job.id, tenantId: job.tenantId, status: 'QUEUED', attemptCount: job.attemptCount },
+        where: { id: job.id, tenantId: job.tenantId, direction: 'OUTBOUND', status: 'QUEUED', attemptCount: job.attemptCount },
         data: {
           status: 'RUNNING',
           attemptCount: { increment: 1 },
@@ -382,14 +384,14 @@ export class OtaSyncRecorderService {
   ): Promise<OtaSyncJob> {
     return this.prisma.$transaction(async (tx) => {
       const job = await tx.otaSyncJob.findFirst({
-        where: { id: jobId, tenantId, status: 'RUNNING', attemptCount: fence.attemptCount, leaseOwner: fence.leaseOwner },
+        where: { id: jobId, tenantId, direction: 'OUTBOUND', status: 'RUNNING', attemptCount: fence.attemptCount, leaseOwner: fence.leaseOwner },
       });
       if (!job) throw new OtaSyncRecorderError('OTA_SYNC_JOB_NOT_RUNNING');
 
       const now = new Date();
       const errorCode = sanitizeErrorCode(reason.code);
       const updated = await tx.otaSyncJob.updateMany({
-        where: { id: job.id, tenantId, status: 'RUNNING', attemptCount: job.attemptCount, leaseOwner: job.leaseOwner },
+        where: { id: job.id, tenantId, direction: 'OUTBOUND', status: 'RUNNING', attemptCount: job.attemptCount, leaseOwner: job.leaseOwner },
         data: { status: 'CANCELLED', nextAttemptAt: null, lastErrorCode: errorCode, leaseOwner: null, leaseExpiresAt: null },
       });
       if (updated.count !== 1) throw new OtaSyncRecorderError('OTA_SYNC_JOB_NOT_RUNNING');
@@ -430,7 +432,7 @@ export class OtaSyncRecorderService {
     const now = options.now ?? new Date();
     return this.prisma.$transaction(async (tx) => {
       const job = await tx.otaSyncJob.findUnique({ where: { id: syncJobId } });
-      if (!job || job.status !== 'RUNNING' || !job.leaseExpiresAt || job.leaseExpiresAt.getTime() > now.getTime()) {
+      if (!job || job.direction !== 'OUTBOUND' || job.status !== 'RUNNING' || !job.leaseExpiresAt || job.leaseExpiresAt.getTime() > now.getTime()) {
         return null;
       }
       const error = new OtaAdapterError('TRANSIENT', 'The worker lease expired before the attempt completed', {
@@ -449,7 +451,7 @@ export class OtaSyncRecorderService {
   /** Ids of QUEUED jobs that are due, oldest first (relay; system context, all tenants). */
   async listDueJobs(now: Date, limit: number): Promise<{ id: string; attemptCount: number }[]> {
     return this.prisma.otaSyncJob.findMany({
-      where: { status: 'QUEUED', OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
+      where: { direction: 'OUTBOUND', status: 'QUEUED', OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
       orderBy: { nextAttemptAt: 'asc' },
       take: limit,
       select: { id: true, attemptCount: true },
@@ -472,14 +474,14 @@ export class OtaSyncRecorderService {
           q."nextAttemptAt",
           q."createdAt"
         FROM "ota_sync_jobs" q
-        WHERE q."status" = 'QUEUED'
+        WHERE q."direction" = 'OUTBOUND' AND q."status" = 'QUEUED'
           AND (q."nextAttemptAt" IS NULL OR q."nextAttemptAt" <= ${now})
           AND NOT EXISTS (
             SELECT 1
             FROM "ota_sync_jobs" r
             WHERE r."tenantId" = q."tenantId"
               AND r."accountId" = q."accountId"
-              AND r."status" = 'RUNNING'
+              AND r."direction" = 'OUTBOUND' AND r."status" = 'RUNNING'
           )
         ORDER BY q."accountId", q."nextAttemptAt" ASC NULLS FIRST, q."createdAt" ASC
       ) j
@@ -491,7 +493,7 @@ export class OtaSyncRecorderService {
   /** Ids of RUNNING jobs whose lease has expired (reaper; system context, all tenants). */
   async listExpiredLeases(now: Date, limit: number): Promise<string[]> {
     const rows = await this.prisma.otaSyncJob.findMany({
-      where: { status: 'RUNNING', leaseExpiresAt: { lt: now } },
+      where: { direction: 'OUTBOUND', status: 'RUNNING', leaseExpiresAt: { lt: now } },
       orderBy: { leaseExpiresAt: 'asc' },
       take: limit,
       select: { id: true },
@@ -555,6 +557,7 @@ export class OtaSyncRecorderService {
       where: {
         id: job.id,
         tenantId: job.tenantId,
+        direction: 'OUTBOUND',
         status: 'RUNNING',
         attemptCount: job.attemptCount,
         leaseOwner: job.leaseOwner,

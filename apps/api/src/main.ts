@@ -5,6 +5,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
 import { AppModule } from './app.module';
 import { GlobalHttpExceptionFilter } from './common/filters/http-exception.filter';
+import { registerOtaWebhookIngress } from './ota/ota-webhook-ingress';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule);
@@ -18,6 +19,8 @@ async function bootstrap(): Promise<void> {
     origin: configService.get<string>('CORS_ORIGIN', 'http://localhost:3000').split(','),
     credentials: true,
   });
+
+  registerOtaWebhookIngress(app);
 
   app.useGlobalPipes(
     new ValidationPipe({

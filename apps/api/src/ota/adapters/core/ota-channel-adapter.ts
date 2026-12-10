@@ -5,7 +5,7 @@ import {
   AvailabilityUpdate,
   CatalogResult,
   ConnectionTestResult,
-  NormalizedReservationEvent,
+  NormalizedWebhookEvent,
   PushResult,
   RateUpdate,
   ReservationPullResult,
@@ -131,7 +131,7 @@ export interface ReservationPullCapability {
 export interface WebhookIngestCapability {
   /** Must verify authenticity before anything is parsed. */
   verifyWebhook(request: WebhookRequest, credentials: CredentialHandle): Promise<boolean>;
-  parseWebhook(request: WebhookRequest): Promise<NormalizedReservationEvent[]>;
+  parseWebhook(request: WebhookRequest): Promise<NormalizedWebhookEvent>;
 }
 
 export interface CatalogFetchCapability {
