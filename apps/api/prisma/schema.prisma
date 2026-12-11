@@ -157,6 +157,8 @@ enum PropertyType {
 }
 
 model Tenant {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision BigInt           @default(1) @ignore
   id           String           @id @default(uuid()) @db.Uuid
   name         String           @db.VarChar(150)
   slug         String           @unique @db.VarChar(100)
@@ -217,6 +219,8 @@ model User {
 }
 
 model Property {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision BigInt       @default(1) @ignore
   id           String       @id @default(uuid()) @db.Uuid
   tenantId     String       @db.Uuid
   name         String       @db.VarChar(150)
@@ -273,6 +277,8 @@ model UserPropertyAccess {
 }
 
 model RoomType {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision    BigInt   @default(1) @ignore
   id                 String   @id @default(uuid()) @db.Uuid
   tenantId           String   @db.Uuid
   propertyId         String   @db.Uuid
@@ -431,6 +437,8 @@ model InventoryIdempotencyKey {
 }
 
 model RatePlan {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision BigInt   @default(1) @ignore
   id           String   @id @default(uuid()) @db.Uuid
   tenantId     String   @db.Uuid
   propertyId   String   @db.Uuid
@@ -529,6 +537,8 @@ model Reservation {
   reservationCode       String            @unique @db.VarChar(40)
   tenantId              String            @db.Uuid
   propertyId            String            @db.Uuid
+  /// Canonical ownership must be established from trusted account provenance before binding.
+  otaAccountId          String?           @ignore @db.Uuid
   source                ReservationSource @default(DIRECT)
   externalReservationId String?           @db.VarChar(150)
   status                ReservationStatus @default(CONFIRMED)
@@ -556,9 +566,17 @@ model Reservation {
   events               ReservationEvent[]
   otaWebhookEvents     OtaWebhookEvent[]
   inventoryAllocations ReservationInventoryAllocation[]
+  otaBinding           OtaReservationBinding?
+  otaBindingProofs     OtaReservationBinding[] @relation("OtaBindingReservationIdentity") @ignore
 
+  otaAccount OtaChannelAccount? @relation("CanonicalOtaReservationAccount", fields: [tenantId, propertyId, otaAccountId], references: [tenantId, propertyId, id], onDelete: NoAction, onUpdate: Restrict, map: "reservations_ota_account_scope_fkey") @ignore
+  otaBindingOwnerProofs OtaReservationBinding[] @relation("OtaBindingReservationOwner") @ignore
+
+  @@unique([tenantId, propertyId, id, otaAccountId], map: "reservations_ota_owner_key")
+  @@index([tenantId, propertyId, otaAccountId], map: "reservations_ota_account_idx")
   @@unique([tenantId, id])
   @@unique([tenantId, propertyId, id])
+  @@unique([tenantId, propertyId, id, source, externalReservationId], map: "reservations_binding_identity_key")
   @@index([tenantId, propertyId, checkInDate])
   @@index([tenantId, propertyId, status])
   @@index([tenantId, propertyId, hasOverbooking])
@@ -654,6 +672,8 @@ model ReservationInventoryAllocation {
 }
 
 model OtaProvider {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision BigInt          @default(1) @ignore
   id           String          @id @default(uuid()) @db.Uuid
   code         OtaProviderCode @unique
   name         String          @db.VarChar(150)
@@ -664,11 +684,16 @@ model OtaProvider {
   updatedAt    DateTime        @updatedAt @db.Timestamptz(6)
 
   channelAccounts OtaChannelAccount[]
+  reservationBindingProofs OtaReservationBinding[] @relation("OtaBindingProviderCode") @ignore
+
+  @@unique([id, code], map: "ota_providers_binding_identity_key")
 
   @@map("ota_providers")
 }
 
 model OtaChannelAccount {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision      BigInt                  @default(1) @ignore
   id                   String                  @id @default(uuid()) @db.Uuid
   tenantId             String                  @db.Uuid
   propertyId           String                  @db.Uuid
@@ -695,16 +720,23 @@ model OtaChannelAccount {
   syncJobs         OtaSyncJob[]
   syncHistory      OtaSyncHistory[]
   webhookEvents    OtaWebhookEvent[]
+  inboundJobs         OtaSyncJob[]            @relation("InboundReservationJobAccount") @ignore
+  reservationBindings OtaReservationBinding[]
+  canonicalReservations Reservation[] @relation("CanonicalOtaReservationAccount") @ignore
+  reservationBindingProofs OtaReservationBinding[] @relation("OtaBindingAccountProvider") @ignore
 
   @@unique([tenantId, id])
   @@unique([tenantId, propertyId, id])
   @@unique([tenantId, propertyId, providerId])
+  @@unique([tenantId, propertyId, id, providerId], map: "ota_accounts_binding_identity_key")
   @@index([tenantId, status])
   @@index([tenantId, propertyId])
   @@map("ota_channel_accounts")
 }
 
 model OtaPropertyMapping {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision      BigInt           @default(1) @ignore
   id                   String           @id @default(uuid()) @db.Uuid
   tenantId             String           @db.Uuid
   accountId            String           @db.Uuid
@@ -726,6 +758,8 @@ model OtaPropertyMapping {
 }
 
 model OtaRoomMapping {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision  BigInt           @default(1) @ignore
   id               String           @id @default(uuid()) @db.Uuid
   tenantId         String           @db.Uuid
   accountId        String           @db.Uuid
@@ -751,6 +785,8 @@ model OtaRoomMapping {
 }
 
 model OtaRatePlanMapping {
+  /// PostgreSQL assigns this revision. Read it through scoped SQL when capturing provenance.
+  inboundRevision      BigInt           @default(1) @ignore
   id                   String           @id @default(uuid()) @db.Uuid
   tenantId             String           @db.Uuid
   accountId            String           @db.Uuid
@@ -784,6 +820,11 @@ model OtaSyncJob {
   direction      OtaSyncDirection
   entityType     OtaSyncEntityType
   entityId       String?           @db.VarChar(150)
+  /// Future inbound processing must use ota_associated_inbound_reservation_jobs and verify the scoped snapshot.
+  /// Legacy entityId alone is insufficient. Use scoped SQL for this association.
+  inboundReceiptId String?           @ignore @db.Uuid
+  /// Mirrors accountId for associated jobs so the scoped account FK leaves historical jobs untouched.
+  inboundAccountId String?           @ignore @db.Uuid
   idempotencyKey String            @db.VarChar(128)
   payloadHash    String            @db.VarChar(64)
   status         OtaSyncJobStatus  @default(QUEUED)
@@ -803,13 +844,17 @@ model OtaSyncJob {
   account  OtaChannelAccount @relation(fields: [tenantId, accountId], references: [tenantId, id], onDelete: Cascade)
   property Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
   history  OtaSyncHistory[]
+  inboundReceipt OtaWebhookEvent?   @relation(fields: [tenantId, propertyId, accountId, inboundReceiptId], references: [tenantId, propertyId, accountId, id], onDelete: NoAction, onUpdate: Restrict, map: "ota_sync_jobs_inbound_receipt_fkey") @ignore
+  inboundAccount OtaChannelAccount? @relation("InboundReservationJobAccount", fields: [tenantId, propertyId, inboundAccountId], references: [tenantId, propertyId, id], onDelete: NoAction, onUpdate: Restrict, map: "ota_sync_jobs_inbound_account_fkey") @ignore
 
   @@unique([tenantId, idempotencyKey])
   @@unique([tenantId, id])
+  @@unique([tenantId, propertyId, accountId, inboundReceiptId], map: "ota_sync_jobs_inbound_receipt_key")
   @@index([tenantId, accountId, status, nextAttemptAt])
   @@index([tenantId, propertyId, createdAt])
   @@index([status, nextAttemptAt])
   @@index([status, leaseExpiresAt])
+  // PostgreSQL enforces inbound claim, recovery and running-job partial indexes.
   @@map("ota_sync_jobs")
 }
 
@@ -867,6 +912,7 @@ model OtaWebhookEvent {
   reservation Reservation?      @relation(fields: [tenantId, reservationId], references: [tenantId, id])
 
   payload OtaWebhookPayload?
+  inboundJob OtaSyncJob?        @ignore
 
   @@unique([tenantId, accountId, externalEventId])
   @@unique([tenantId, propertyId, accountId, id], map: "ota_webhook_events_scoped_receipt_key")
@@ -893,4 +939,35 @@ model OtaWebhookPayload {
   @@id([tenantId, propertyId, accountId, eventId])
   @@index([expiresAt])
   @@map("ota_webhook_payloads")
+}
+
+model OtaReservationBinding {
+  tenantId                      String  @db.Uuid
+  propertyId                    String  @db.Uuid
+  accountId                     String  @db.Uuid
+  externalReservationId         String  @db.VarChar(150)
+  reservationId                 String? @db.Uuid
+  requiresReview                Boolean @default(false)
+  lastAppliedReservationVersion Int?
+  lastOrderingScheme            String? @db.VarChar(150)
+  lastOrderingSequence          BigInt?
+  lastAppliedIntentHash         String? @db.VarChar(64)
+  /// PostgreSQL derives the proof on resolution and enforces its parent identities through foreign keys.
+  boundProviderId        String?            @ignore @db.Uuid
+  boundProviderCode      OtaProviderCode?   @ignore
+  boundReservationSource ReservationSource? @ignore
+
+  account     OtaChannelAccount @relation(fields: [tenantId, propertyId, accountId], references: [tenantId, propertyId, id], onDelete: NoAction, onUpdate: Restrict, map: "ota_reservation_bindings_account_scope_fkey")
+  reservation Reservation?      @relation(fields: [tenantId, propertyId, reservationId], references: [tenantId, propertyId, id], onDelete: NoAction, onUpdate: Restrict, map: "ota_reservation_bindings_reservation_scope_fkey")
+
+  accountProof OtaChannelAccount? @relation("OtaBindingAccountProvider", fields: [tenantId, propertyId, accountId, boundProviderId], references: [tenantId, propertyId, id, providerId], onDelete: NoAction, onUpdate: Restrict, map: "ota_bindings_account_provider_fkey") @ignore
+  providerProof OtaProvider? @relation("OtaBindingProviderCode", fields: [boundProviderId, boundProviderCode], references: [id, code], onDelete: NoAction, onUpdate: Restrict, map: "ota_bindings_provider_code_fkey") @ignore
+  reservationProof Reservation? @relation("OtaBindingReservationIdentity", fields: [tenantId, propertyId, reservationId, boundReservationSource, externalReservationId], references: [tenantId, propertyId, id, source, externalReservationId], onDelete: NoAction, onUpdate: Restrict, map: "ota_bindings_reservation_identity_fkey") @ignore
+
+  ownerProof Reservation? @relation("OtaBindingReservationOwner", fields: [tenantId, propertyId, reservationId, accountId], references: [tenantId, propertyId, id, otaAccountId], onDelete: NoAction, onUpdate: Restrict, map: "ota_bindings_reservation_owner_fkey") @ignore
+
+  @@index([boundProviderId, boundProviderCode], map: "ota_bindings_provider_code_idx")
+  @@id([tenantId, propertyId, accountId, externalReservationId])
+  @@unique([tenantId, propertyId, reservationId], map: "ota_reservation_bindings_reservation_key")
+  @@map("ota_reservation_bindings")
 }
