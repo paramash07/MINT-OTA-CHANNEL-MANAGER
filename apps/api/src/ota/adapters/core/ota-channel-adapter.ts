@@ -1,11 +1,11 @@
 import { OtaProviderCode } from '@prisma/client';
 import { CredentialHandle } from './credential-handle';
 import { OtaHttpTransport } from './http-transport';
+import { ParsedWebhookDelivery } from './normalized-webhook-event';
 import {
   AvailabilityUpdate,
   CatalogResult,
   ConnectionTestResult,
-  NormalizedWebhookEvent,
   PushResult,
   RateUpdate,
   ReservationPullResult,
@@ -131,7 +131,7 @@ export interface ReservationPullCapability {
 export interface WebhookIngestCapability {
   /** Must verify authenticity before anything is parsed. */
   verifyWebhook(request: WebhookRequest, credentials: CredentialHandle): Promise<boolean>;
-  parseWebhook(request: WebhookRequest): Promise<NormalizedWebhookEvent>;
+  parseWebhook(request: WebhookRequest): Promise<ParsedWebhookDelivery>;
 }
 
 export interface CatalogFetchCapability {

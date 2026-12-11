@@ -866,8 +866,31 @@ model OtaWebhookEvent {
   property    Property          @relation(fields: [tenantId, propertyId], references: [tenantId, id], onDelete: Cascade)
   reservation Reservation?      @relation(fields: [tenantId, reservationId], references: [tenantId, id])
 
+  payload OtaWebhookPayload?
+
   @@unique([tenantId, accountId, externalEventId])
+  @@unique([tenantId, propertyId, accountId, id], map: "ota_webhook_events_scoped_receipt_key")
   @@index([tenantId, propertyId, receivedAt])
   @@index([tenantId, status, receivedAt])
   @@map("ota_webhook_events")
+}
+
+model OtaWebhookPayload {
+  tenantId      String   @db.Uuid
+  propertyId    String   @db.Uuid
+  accountId     String   @db.Uuid
+  eventId       String   @db.Uuid
+  ciphertext    Bytes
+  nonce         Bytes
+  authTag       Bytes
+  keyVersion    Int
+  schemaVersion Int
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  expiresAt     DateTime @db.Timestamptz(6)
+
+  event OtaWebhookEvent @relation(fields: [tenantId, propertyId, accountId, eventId], references: [tenantId, propertyId, accountId, id], onDelete: Cascade, onUpdate: Restrict, map: "ota_webhook_payloads_scoped_receipt_fkey")
+
+  @@id([tenantId, propertyId, accountId, eventId])
+  @@index([expiresAt])
+  @@map("ota_webhook_payloads")
 }

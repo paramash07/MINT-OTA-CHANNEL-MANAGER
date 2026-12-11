@@ -234,6 +234,15 @@ These checks are verified with in-memory connectors only. Two properties depend 
 
 `adapters/testing/` contains `MockOtaAdapter` (scriptable success, partial rejection, classified failures, unexpected throws) and the reusable adapter contract suite. The folder is excluded from the production build (`tsconfig.build.json`), production code is tested not to import it, and the registry refuses `TEST_ONLY` adapters outside tests. All mock results are simulated and are never real provider responses.
 
+
+### Phase 8G.4.1 durable reservation snapshots (mock-only)
+
+The verified webhook route may store a versioned, allowlisted reservation snapshot in `ota_webhook_payloads`. PostgreSQL binds each envelope to exactly one receipt and its tenant, property and account. AES-256-GCM authenticates those IDs, the receipt UUID, the schema and key versions, the SHA-256 body digest and expiry. The receipt and inbound job commit together with the envelope. Raw requests, signatures and guest fields are excluded. No reservation or inventory mutation occurs in this phase. The eventual canonical guest name for these events is the fixed label `OTA guest`.
+
+Snapshot encryption uses `OTA_WEBHOOK_PAYLOAD_KEYS_JSON`, a JSON array of distinct entries with a positive integer `version` and a canonical Base64-encoded random 32-byte `key`, and `OTA_WEBHOOK_PAYLOAD_KEY_VERSION`, the active version. Supply both settings or omit both when successful webhook verification is disabled. Keep old versions in the payload keyring until their envelopes expire or are removed. Payload keys must differ from OTA credential keys. Never put key material in source control.
+
+Version 1 mock prices support INR and require the signed per-room nightly charges, multiplied by quantity, to reconcile exactly to the booking total. Unsupported monetary semantics receive a fixed manual-review response without creating a receipt, envelope or job. Legacy receipts retain their existing deduplication behavior and are ineligible for payload-based processing. New envelopes expire after at most 30 days. Payload deletion on successful future processing, automatic purging and the initial 90-day receipt deduplication retention target remain follow-up work.
+
 ### Remaining Phase 8 work (proposed subphases)
 
 - **8F** — BullMQ outbound sync queues and workers (Redis job data limited to ids), triggers from inventory/rate changes, per-account serialization (BullMQ groups are a Pro feature; the open-source alternative must be chosen). 8F must satisfy the mandatory requirements below.

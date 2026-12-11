@@ -14,6 +14,7 @@ import { OtaRatePlanMappingsService } from './ota-rate-plan-mappings.service';
 import { OtaRoomMappingsController } from './ota-room-mappings.controller';
 import { OtaRoomMappingsService } from './ota-room-mappings.service';
 import { OtaSyncRecorderService } from './ota-sync-recorder.service';
+import { OtaWebhookPayloadEncryptionService } from './ota-webhook-payload-encryption.service';
 import { OtaWebhookService } from './ota-webhook.service';
 
 @Module({
@@ -36,6 +37,7 @@ import { OtaWebhookService } from './ota-webhook.service';
     OtaCredentialAccessService,
     OtaMappingResolverService,
     OtaSyncRecorderService,
+    OtaWebhookPayloadEncryptionService,
     OtaWebhookService,
   ],
   exports: [

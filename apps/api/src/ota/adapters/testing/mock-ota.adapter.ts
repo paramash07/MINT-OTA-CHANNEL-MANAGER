@@ -4,7 +4,7 @@
 // must never be presented as real provider responses.
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { OtaProviderCode } from '@prisma/client';
+import { OtaProviderCode, Prisma } from '@prisma/client';
 import { z } from 'zod';
 import {
   ADAPTER_DESCRIPTOR_SCHEMA_VERSION,
@@ -15,6 +15,9 @@ import {
   ConnectivityRoute,
   OtaChannelAdapter,
 } from '../core/ota-channel-adapter';
+import {
+  normalizedWebhookEventSchema, webhookRoomSchema, WEBHOOK_MAX_ROOM_QUANTITY, WEBHOOK_SNAPSHOT_VERSION, WebhookPricingReview,
+} from '../core/normalized-webhook-event';
 import { OtaAdapterError, OtaAdapterErrorCategory } from '../core/ota-adapter-error';
 import {
   AvailabilityUpdate,
@@ -23,6 +26,53 @@ import {
   RateUpdate,
   ReservationPullResult,
 } from '../core/normalized-types';
+import { scanJsonMembers } from './json-duplicate-members';
+
+const receiptFields = z.object({
+  externalPropertyId: z.string(),
+  externalEventId: z.string().optional(),
+  eventType: z.enum(['NEW', 'MODIFY', 'CANCEL']),
+  provider: z.nativeEnum(OtaProviderCode).optional(),
+});
+const receiptFieldNames = Object.keys(receiptFields.shape);
+
+const orderingFields = z.object({ scheme: z.string(), value: z.string() });
+const snapshotFields = z.object({
+  externalReservationId: z.string(),
+  ordering: orderingFields.optional(),
+});
+const stayFields = z.object({
+  checkInDate: z.string(),
+  checkOutDate: z.string(),
+  currency: z.string(),
+  totalAmount: z.string(),
+  rooms: z.array(webhookRoomSchema.strip()).max(50),
+});
+
+// The mock wire contract explicitly permits these nonpricing fields, which
+// are discarded when building the snapshot. Unknown fields require review.
+const ignoredText = z.string().optional();
+const cancelWire = z.object({
+  ...receiptFields.shape,
+  ...snapshotFields.shape,
+  ordering: orderingFields.extend({ extra: ignoredText }).strict().optional(),
+  tenantId: ignoredText,
+  propertyId: ignoredText,
+  accountId: ignoredText,
+  guestEmail: ignoredText,
+  guestName: ignoredText,
+  notes: ignoredText,
+}).strict();
+const stayWire = cancelWire.extend({
+  ...stayFields.shape,
+  priceBasis: z.literal('nightly-total'),
+  rooms: z.array(webhookRoomSchema.extend({ guestPhone: ignoredText, paymentCard: ignoredText })).max(50),
+});
+
+function isSupportedQuantity(token: string): boolean {
+  const quantity = new Prisma.Decimal(token);
+  return quantity.isInteger() && quantity.gte(1) && quantity.lte(WEBHOOK_MAX_ROOM_QUANTITY);
+}
 
 /** Scripted behaviour for the next call of a capability. */
 export type MockBehaviour =
@@ -98,20 +148,35 @@ export class MockOtaAdapter implements OtaChannelAdapter {
           return timingSafeEqual(expected, Buffer.from(signature, 'hex'));
         },
         parseWebhook: async (request) => {
-          const payload: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(request.rawBody));
-          const event = z.object({
-            externalPropertyId: z.string(),
-            externalEventId: z.string().optional(),
-            eventType: z.enum(['NEW', 'MODIFY', 'CANCEL']),
-            provider: z.nativeEnum(OtaProviderCode).optional(),
-          }).parse(payload);
-          if (event.provider && !this.descriptor.providers.includes(event.provider)) {
+          const json = new TextDecoder('utf-8', { fatal: true }).decode(request.rawBody);
+          const scanned = scanJsonMembers(json, receiptFieldNames);
+          const parsed = receiptFields.parse(scanned.identity);
+          if (parsed.provider && !this.descriptor.providers.includes(parsed.provider)) {
             throw new Error('Mock webhook provider mismatch');
           }
+          const { externalPropertyId, externalEventId, eventType } = parsed;
+          const identity = { externalPropertyId, externalEventId: externalEventId ?? null, eventType };
           return {
-            externalPropertyId: event.externalPropertyId,
-            externalEventId: event.externalEventId ?? null,
-            eventType: event.eventType,
+            identity,
+            normalize: () => {
+              if (scanned.duplicateMembers) throw new WebhookPricingReview();
+              if (!scanned.rooms.every(({ quantity }) => quantity !== null && isSupportedQuantity(quantity))) {
+                throw new WebhookPricingReview();
+              }
+              // All room quantities are now known to be exactly representable as JS numbers.
+              const payload: unknown = JSON.parse(json);
+              const wire = (identity.eventType === 'CANCEL' ? cancelWire : stayWire).safeParse(payload);
+              if (!wire.success) {
+                if (wire.error.issues.some(({ code, path }) => code === 'unrecognized_keys' || path[0] === 'priceBasis' ||
+                  (path[0] === 'rooms' && path[2] === 'quantity'))) {
+                  throw new WebhookPricingReview();
+                }
+                throw wire.error;
+              }
+              const base = { ...identity, ...snapshotFields.parse(wire.data), schemaVersion: WEBHOOK_SNAPSHOT_VERSION };
+              if (identity.eventType === 'CANCEL') return normalizedWebhookEventSchema.parse(base);
+              return normalizedWebhookEventSchema.parse({ ...base, ...stayFields.parse(wire.data) });
+            },
           };
         },
       },

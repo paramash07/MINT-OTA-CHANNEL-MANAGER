@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { readWebhookPayloadKeyring } from './webhook-payload-keyring';
 
 export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -18,6 +19,8 @@ export const envSchema = z.object({
   ENCRYPTION_MASTER_KEY: z.string().min(1),
   ENCRYPTION_KEY_VERSION: z.coerce.number().int().min(1).default(1),
   ENCRYPTION_PREVIOUS_KEYS_JSON: z.string().optional().default(''),
+  OTA_WEBHOOK_PAYLOAD_KEY_VERSION: z.union([z.number(), z.string()]).optional(),
+  OTA_WEBHOOK_PAYLOAD_KEYS_JSON: z.string().optional(),
   MASTER_ADMIN_EMAIL: z.string().optional(),
   MASTER_ADMIN_INITIAL_PASSWORD: z.string().optional(),
 });
@@ -69,6 +72,13 @@ export function validateEnv(config: Record<string, unknown>): AppEnv {
       );
     }
   }
+
+  readWebhookPayloadKeyring(
+    parsed.data.OTA_WEBHOOK_PAYLOAD_KEY_VERSION,
+    parsed.data.OTA_WEBHOOK_PAYLOAD_KEYS_JSON,
+    parsed.data.ENCRYPTION_MASTER_KEY,
+    parsed.data.ENCRYPTION_PREVIOUS_KEYS_JSON,
+  );
 
   return parsed.data;
 }

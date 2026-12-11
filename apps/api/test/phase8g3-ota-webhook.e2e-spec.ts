@@ -2,7 +2,11 @@ process.env.DATABASE_URL =
   process.env.DATABASE_URL ||
   'postgresql://mint_user:mint_dev_password@localhost:5432/mint_ota_db?schema=public';
 
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+
+process.env.OTA_WEBHOOK_PAYLOAD_KEY_VERSION = '1';
+process.env.OTA_WEBHOOK_PAYLOAD_KEYS_JSON = JSON.stringify([{ version: 1, key: randomBytes(32).toString('base64') }]);
+
 import { request as httpRequest } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { INestApplication, Logger } from '@nestjs/common';
@@ -19,6 +23,9 @@ import { CredentialEncryptionService } from '../src/ota/credential-encryption.se
 import { OtaCredentialAccessService } from '../src/ota/ota-credential-access.service';
 import { OtaMappingResolverService } from '../src/ota/ota-mapping-resolver.service';
 import { OtaSyncRecorderService } from '../src/ota/ota-sync-recorder.service';
+import {
+  OtaWebhookPayloadEncryptionService, WEBHOOK_PAYLOAD_RETENTION_MS,
+} from '../src/ota/ota-webhook-payload-encryption.service';
 import { OTA_WEBHOOK_MAX_BYTES, registerOtaWebhookIngress } from '../src/ota/ota-webhook-ingress';
 import { OtaSyncProcessorService } from '../src/ota/sync/ota-sync-processor.service';
 import { OtaSyncRelayService } from '../src/ota/sync/ota-sync-relay.service';
@@ -112,10 +119,17 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
   });
 
   function event(fields: Record<string, unknown> = {}) {
-    return { externalPropertyId: scope.externalPropertyId, externalEventId: randomUUID(), eventType: 'NEW', ...fields };
+    return {
+      externalPropertyId: scope.externalPropertyId, externalEventId: randomUUID(), externalReservationId: randomUUID(),
+      eventType: 'NEW', checkInDate: '2026-12-20', checkOutDate: '2026-12-22', currency: 'INR',
+      priceBasis: 'nightly-total', totalAmount: '0.12',
+      rooms: [{ externalRoomId: 'synthetic-room', quantity: 2, adults: 1, children: 0,
+        nightlyAmounts: { '2026-12-20': '0.01', '2026-12-21': '0.05' } }],
+      ...fields,
+    };
   }
 
-  function deliver(body: string, accountId = scope.accountId, signed = signature(body), application = app) {
+  function deliver(body: string, accountId: string = scope.accountId, signed = signature(body), application = app) {
     return request(application.getHttpServer()).post(route(accountId))
       .set('Content-Type', 'application/json').set(SIGNATURE, signed).send(body);
   }
@@ -298,6 +312,7 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
       where: { accountId: scope.accountId, payloadHash: digest(body) },
     });
     expect(stored).toMatchObject({ signatureValid: true, status: 'QUEUED', eventType: 'RESERVATION_NEW' });
+    expect(await prisma.otaWebhookPayload.count({ where: { eventId: stored.id } })).toBe(1);
     expect(await prisma.otaSyncJob.findFirstOrThrow({ where: { entityId: stored.id, accountId: scope.accountId } }))
       .toMatchObject({ direction: 'INBOUND', entityType: 'RESERVATION', status: 'QUEUED', attemptCount: 0, payloadHash: digest(body) });
   });
@@ -359,6 +374,7 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
     });
     await deliver(body, account.accountId).expect(500, { code: 'OTA_WEBHOOK_UNAVAILABLE' });
     expect(await counts(account.accountId)).toEqual({ events: 0, jobs: 1 });
+    expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(0);
     await prisma.otaSyncJob.delete({ where: { id: blocker.id } });
     await deliver(body, account.accountId).expect(202);
     expect(await counts(account.accountId)).toEqual({ events: 1, jobs: 1 });
@@ -366,7 +382,8 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
 
   it('keeps sensitive webhook data out of persistence, logs, audit metadata and Redis', async () => {
     const account = await seed();
-    const accountData = { externalPropertyId: account.externalPropertyId, externalEventId: GUEST, guestEmail: GUEST };
+    const rawEventId = 'mock-private-event-identifier';
+    const accountData = { externalPropertyId: account.externalPropertyId, externalEventId: rawEventId, guestEmail: GUEST };
     const body = JSON.stringify(event(accountData));
     const logs = ['error', 'warn', 'log', 'debug', 'verbose'].map((level) =>
       jest.spyOn(Logger.prototype, level as 'error').mockImplementation(() => undefined),
@@ -394,8 +411,10 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
       expect(await relay.runRelayTick()).toEqual({ dueCount: 0, enqueuedCount: 0 });
       expect(await queue.queue.getJob(otaSyncDeliveryJobId(jobs[0].id, 1))).toBeUndefined();
       expect(await queue.queue.getJobs()).toEqual([]);
-      const stores = JSON.stringify([events, jobs, audit, logs.map((log) => log.mock.calls)]);
-      for (const sensitive of [body, GUEST, SECRET, signature(body)]) expect(stores).not.toContain(sensitive);
+      const envelopes = await prisma.otaWebhookPayload.findMany({ where: { accountId: account.accountId } });
+      expect(envelopes).toHaveLength(1);
+      const stores = JSON.stringify([events, envelopes, jobs, audit, logs.map((log) => log.mock.calls)]);
+      for (const sensitive of [body, GUEST, SECRET, rawEventId, signature(body)]) expect(stores).not.toContain(sensitive);
     } finally {
       await queue.onModuleDestroy();
     }
@@ -429,6 +448,202 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
     expect(await recorder.recoverExpiredLease(job.id, { now })).toBeNull();
     expect(await prisma.otaSyncJob.findUnique({ where: { id: job.id } })).toEqual(running);
     expect(await prisma.otaSyncHistory.count({ where: { jobId: job.id } })).toBe(0);
+  });
+
+  it('uses an allowlisted encrypted snapshot and rejects a cross-scope payload foreign key', async () => {
+    const account = await seed();
+    const other = await seed();
+    const fields = event({ externalPropertyId: account.externalPropertyId, guestName: GUEST, notes: GUEST });
+    const rooms = fields.rooms.map((room) => ({ ...room, guestPhone: GUEST, paymentCard: GUEST }));
+    const body = JSON.stringify({ ...fields, rooms, ordering: { scheme: 'mock.sequence', value: '42', extra: GUEST } });
+    await deliver(body, account.accountId.toUpperCase()).expect(202, { accepted: true });
+    const receipt = await prisma.otaWebhookEvent.findFirstOrThrow({ where: { accountId: account.accountId } });
+    const envelope = await prisma.otaWebhookPayload.findFirstOrThrow({ where: { eventId: receipt.id } });
+    const context = { ...account, eventId: receipt.id, payloadHash: receipt.payloadHash };
+    const snapshot = app.get(OtaWebhookPayloadEncryptionService).decrypt(envelope, context);
+    expect(snapshot).toEqual({
+      schemaVersion: 1, externalPropertyId: account.externalPropertyId, externalEventId: fields.externalEventId,
+      externalReservationId: fields.externalReservationId, eventType: 'NEW',
+      ordering: { scheme: 'mock.sequence', value: '42' },
+      checkInDate: fields.checkInDate, checkOutDate: fields.checkOutDate, currency: fields.currency,
+      totalAmount: fields.totalAmount, rooms: fields.rooms,
+    });
+    expect(envelope.expiresAt.getTime() - receipt.receivedAt.getTime()).toBe(WEBHOOK_PAYLOAD_RETENTION_MS);
+    expect(await prisma.otaWebhookPayload.count({ where: { eventId: receipt.id } })).toBe(1);
+    await expect(prisma.otaWebhookPayload.create({
+      data: { ...envelope, tenantId: other.tenantId, accountId: other.accountId, propertyId: other.propertyId },
+    })).rejects.toMatchObject({ code: 'P2003' });
+    expect(Buffer.from(envelope.ciphertext).includes(Buffer.from(GUEST))).toBe(false);
+  });
+
+  it('accepts a minimal CANCEL without stay data and rejects unsupported price semantics without partial writes', async () => {
+    const account = await seed();
+    const externalPropertyId = account.externalPropertyId;
+    const cancel = {
+      externalPropertyId, externalReservationId: randomUUID(), externalEventId: randomUUID(), eventType: 'CANCEL',
+      ordering: { scheme: 'mock.sequence', value: '42' }, guestEmail: GUEST,
+    };
+    await deliver(JSON.stringify(cancel), account.accountId).expect(202);
+    const receipt = await prisma.otaWebhookEvent.findFirstOrThrow({ where: { accountId: account.accountId } });
+    const envelope = await prisma.otaWebhookPayload.findFirstOrThrow({ where: { eventId: receipt.id } });
+    const { externalReservationId, externalEventId, eventType, ordering } = cancel;
+    expect(app.get(OtaWebhookPayloadEncryptionService).decrypt(envelope, {
+      ...account, eventId: receipt.id, payloadHash: receipt.payloadHash,
+    })).toEqual({ externalPropertyId, externalReservationId, externalEventId, eventType, ordering, schemaVersion: 1 });
+
+    for (const pricing of [{ currency: 'USD' }, { totalAmount: '0.11' }, { priceBasis: 'tax-exclusive' }, { fees: '0.01' }]) {
+      const body = JSON.stringify(event({ externalPropertyId, ...pricing }));
+      await deliver(body, account.accountId).expect(422, { code: 'OTA_WEBHOOK_MANUAL_REVIEW' });
+    }
+    expect(await counts(account.accountId)).toEqual({ events: 1, jobs: 1 });
+    expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(1);
+  });
+
+  it('rolls back the receipt when encryption or the database envelope insert fails', async () => {
+    const account = await seed();
+    const body = JSON.stringify(event({ externalPropertyId: account.externalPropertyId }));
+    const service = app.get(OtaWebhookPayloadEncryptionService);
+    const encrypt = service.encrypt.bind(service);
+    const encryptionSpy = jest.spyOn(service, 'encrypt');
+    encryptionSpy.mockImplementationOnce(() => { throw new Error(GUEST); });
+    encryptionSpy.mockImplementationOnce((...args) => ({ ...encrypt(...args), nonce: Buffer.alloc(1) }));
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await deliver(body, account.accountId).expect(500, { code: 'OTA_WEBHOOK_UNAVAILABLE' });
+      expect(await counts(account.accountId)).toEqual({ events: 0, jobs: 0 });
+      expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(0);
+    }
+    await deliver(body, account.accountId).expect(202);
+    expect(await counts(account.accountId)).toEqual({ events: 1, jobs: 1 });
+    expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(1);
+  });
+
+  it('rejects ambiguous pricing before writing any receipt, envelope, or job', async () => {
+    const { accountId, externalPropertyId } = await seed();
+    const fields = event({ externalPropertyId });
+    const valid = JSON.stringify(fields);
+    const rejected = [
+      valid.replace('"priceBasis":"nightly-total"', '"priceBasis":"tax-exclusive","priceBasis":"nightly-total"'),
+      valid.replace('"2026-12-20":"0.01"', '"2026-12-20":"0.03","2026-12-2\\u0030":"0.01"'),
+      JSON.stringify({ ...fields, ordering: { scheme: 'sequence', value: '42' } })
+        .replace('"value":"42"', '"value":"41","value":"42"'),
+      JSON.stringify({ ...fields, taxAmount: GUEST }),
+      JSON.stringify({ ...fields, fees: [{ amount: '0.01' }] }),
+      JSON.stringify({ ...fields, taxIncluded: true }),
+      JSON.stringify({ ...fields, rooms: [{ ...fields.rooms[0], serviceCharge: '0.01' }] }),
+      JSON.stringify({ ...fields, priceBasis: 'tax-exclusive' }),
+      JSON.stringify({ ...fields, priceBasis: undefined }),
+      JSON.stringify({ externalPropertyId, externalEventId: fields.externalEventId,
+        externalReservationId: fields.externalReservationId, eventType: 'CANCEL', cancellationFee: '0.01' }),
+    ];
+    const pricingApp = await start(registry);
+    try {
+      const deliverPricing = (body: string) => deliver(body, accountId, signature(body), pricingApp);
+      for (const body of rejected) {
+        await deliverPricing(body).expect(422, { code: 'OTA_WEBHOOK_MANUAL_REVIEW' });
+        expect(await counts(accountId)).toEqual({ events: 0, jobs: 0 });
+        expect(await prisma.otaWebhookPayload.count({ where: { accountId } })).toBe(0);
+      }
+
+      await deliverPricing(valid).expect(202, { accepted: true });
+      expect(await counts(accountId)).toEqual({ events: 1, jobs: 1 });
+      expect(await prisma.otaWebhookPayload.count({ where: { accountId } })).toBe(1);
+    } finally {
+      await pricingApp.close();
+    }
+  });
+
+  it('validates the exact signed room quantity before reconciling or writing prices', async () => {
+    const { accountId, externalPropertyId } = await seed();
+    const quantityApp = await start(registry);
+    const parse = jest.spyOn(JSON, 'parse');
+    try {
+      const expectNoWrites = async () => {
+        expect(await counts(accountId)).toEqual({ events: 0, jobs: 0 });
+        expect(await prisma.otaWebhookPayload.count({ where: { accountId } })).toBe(0);
+      };
+      for (const quantity of ['2e+', '02', '+2', '2,', '2 3']) {
+        const body = JSON.stringify(event({ externalPropertyId })).replace('"quantity":2', '"quantity":' + quantity);
+        await deliver(body, accountId, signature(body), quantityApp).expect(400, { code: 'OTA_WEBHOOK_INVALID_EVENT' });
+        expect(parse.mock.calls.some(([source]) => source === body)).toBe(false);
+        await expectNoWrites();
+      }
+
+      const rejected = [
+        ['2.5', '0.15'],
+        ['2.0000000000000001', '0.12'],
+        ['1.0000000000000001', '0.06'],
+        ['0', '0'],
+        ['-2', '0.12'],
+        ['101', '6.06'],
+        ['2e99999999999999999999', '0.12'],
+        ['2e-99999999999999999999', '0'],
+        ['"2"', '0.12'],
+      ];
+      for (const [quantity, totalAmount] of rejected) {
+        const body = JSON.stringify(event({ externalPropertyId, totalAmount }))
+          .replace('"quantity":2', '"quantity":' + quantity);
+        await deliver(body, accountId, signature(body), quantityApp).expect(422, { code: 'OTA_WEBHOOK_MANUAL_REVIEW' });
+        expect(parse.mock.calls.some(([source]) => source === body)).toBe(false);
+        await expectNoWrites();
+      }
+
+      const fields = event({ externalPropertyId, totalAmount: '0.24' });
+      const room = JSON.stringify(fields.rooms[0]);
+      const fractionalRoom = room.replace('"quantity":2', '"quant\\u0069ty":2.0000000000000001');
+      const roundedSecondRoom = JSON.stringify({ ...fields, rooms: [] })
+        .replace('"rooms":[]', '"rooms":[' + room + ',' + fractionalRoom + ']');
+      await deliver(roundedSecondRoom, accountId, signature(roundedSecondRoom), quantityApp)
+        .expect(422, { code: 'OTA_WEBHOOK_MANUAL_REVIEW' });
+      expect(parse.mock.calls.some(([source]) => source === roundedSecondRoom)).toBe(false);
+      await expectNoWrites();
+
+      const accepted = [['1', '0.06'], ['2', '0.12'], ['2.0', '0.12'], ['20e-1', '0.12'], ['100', '6.00']];
+      for (const [quantity, totalAmount] of accepted) {
+        const body = JSON.stringify(event({ externalPropertyId, totalAmount }))
+          .replace('"quantity":2', '"quantity": ' + quantity);
+        await deliver(body, accountId, signature(body), quantityApp).expect(202, { accepted: true });
+        expect(parse.mock.calls.some(([source]) => source === body)).toBe(true);
+        expect(await prisma.otaWebhookEvent.count({ where: { accountId, payloadHash: digest(body) } })).toBe(1);
+      }
+      expect(await counts(accountId)).toEqual({ events: accepted.length, jobs: accepted.length });
+      expect(await prisma.otaWebhookPayload.count({ where: { accountId } })).toBe(accepted.length);
+    } finally {
+      parse.mockRestore();
+      await quantityApp.close();
+    }
+  });
+
+  it.each([
+    ['ordinary', ''],
+    ['trailing whitespace', ' \t'],
+    ['embedded control character', '\u0001suffix'],
+  ])('preserves Phase 8G.3 receipt deduplication (%s)', async (_label, suffix) => {
+    const account = await seed();
+    const externalEventId = randomUUID() + suffix;
+    const body = JSON.stringify(event({ externalEventId, externalPropertyId: account.externalPropertyId }))
+      .replace('"quantity":2', '"quantity":2.0000000000000001')
+      .replace('"externalEventId":', '"externalEventId":"superseded","externalEventId":');
+    const storedId = 'webhook:event:' + digest(JSON.stringify([mock.descriptor.adapterId, externalEventId]));
+    const { tenantId, accountId, propertyId } = account;
+    const payloadHash = digest(body);
+    const receipt = await prisma.otaWebhookEvent.create({
+      data: { tenantId, accountId, propertyId, externalEventId: storedId, eventType: 'RESERVATION_NEW',
+        payloadHash, signatureValid: true, status: 'QUEUED' },
+    });
+    await prisma.otaSyncJob.create({
+      data: { tenantId, accountId, propertyId, direction: 'INBOUND', entityType: 'RESERVATION', entityId: receipt.id,
+        idempotencyKey: 'ota-webhook:' + digest(JSON.stringify([accountId, storedId])), payloadHash },
+    });
+    await deliver(body, accountId, '0'.repeat(64)).expect(401, { code: 'OTA_WEBHOOK_UNAUTHORIZED' });
+    await deliver(body, accountId).expect(202, { accepted: true });
+    await deliver(body + '\n', accountId).expect(409, { code: 'OTA_WEBHOOK_EVENT_CONFLICT' });
+    if (suffix) {
+      const newBody = JSON.stringify(event({ externalPropertyId: account.externalPropertyId, externalEventId: randomUUID() + suffix }));
+      await deliver(newBody, accountId).expect(400, { code: 'OTA_WEBHOOK_INVALID_EVENT' });
+    }
+    expect(await counts(accountId)).toEqual({ events: 1, jobs: 1 });
+    expect(await prisma.otaWebhookEvent.findUnique({ where: { id: receipt.id } })).toEqual(receipt);
+    expect(await prisma.otaWebhookPayload.count({ where: { accountId } })).toBe(0);
   });
 
   it('rate limits a socket address independently of caller-supplied forwarding headers', async () => {
