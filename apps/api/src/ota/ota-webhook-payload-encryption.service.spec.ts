@@ -1,7 +1,9 @@
 import { ConfigService } from '@nestjs/config';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { validateEnv } from '../config/env.validation';
 import { normalizedWebhookEventSchema } from './adapters/core/normalized-webhook-event';
+import { OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES } from './ota-webhook-limits';
+import { WebhookSnapshotV2, webhookSnapshotV2Schema } from './ota-webhook-snapshot';
 import { OtaWebhookPayloadEncryptionService, WEBHOOK_PAYLOAD_RETENTION_MS } from './ota-webhook-payload-encryption.service';
 
 const oldKey = randomBytes(32).toString('base64');
@@ -15,6 +17,23 @@ const cancel = {
   schemaVersion: 1, eventType: 'CANCEL', externalPropertyId: 'property', externalReservationId: 'reservation',
   externalEventId: 'event', ordering: { scheme: 'mock.sequence', value: '42' },
 } as const;
+const v2: WebhookSnapshotV2 = {
+  schemaVersion: 2,
+  event: cancel,
+  provenance: {
+    accountCredentialRevision: '9007199254740993',
+    tenantRevision: '1',
+    provider: {
+      id: randomUUID(), code: 'BOOKING_COM', revision: '2', isActive: true,
+      adapterId: 'mock.test', adapterVersion: '0.0.0', integrationStatus: 'TEST_ONLY',
+    },
+    propertyMapping: {
+      id: randomUUID(), status: 'ACTIVE', revision: '3', externalPropertyId: cancel.externalPropertyId,
+      propertyId: scope.propertyId, propertyRevision: '4',
+    },
+    rooms: [],
+  },
+};
 const stay = {
   ...cancel, eventType: 'MODIFY', checkInDate: '2028-02-29', checkOutDate: '2028-03-01', currency: 'INR',
   totalAmount: '0.10',
@@ -74,6 +93,109 @@ describe('webhook snapshot encryption and keyring', () => {
     const rotated = encryption(2, [{ version: 1, key: oldKey }, { version: 2, key: newKey }]);
     expect(rotated.decrypt(envelope, scope)).toEqual(cancel);
     expect(rotated.encrypt(cancel, scope, date).keyVersion).toBe(2);
+  });
+
+  it('reads historical v1 AAD and rotates v2 encryption while retaining both old payload formats', () => {
+    const expiresAt = new Date(Date.now() + WEBHOOK_PAYLOAD_RETENTION_MS);
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', Buffer.from(oldKey, 'base64'), nonce);
+    cipher.setAAD(Buffer.from(JSON.stringify([
+      'mint:ota-webhook-payload', scope.tenantId, scope.propertyId, scope.accountId, scope.eventId,
+      1, scope.payloadHash, 1, expiresAt.toISOString(),
+    ])));
+    const bytes = Buffer.concat([cipher.update(JSON.stringify(cancel), 'utf8'), cipher.final()]);
+    const historical = { schemaVersion: 1, keyVersion: 1, expiresAt, nonce, ciphertext: bytes, authTag: cipher.getAuthTag() };
+    const before = encryption(1, [{ version: 1, key: oldKey }]);
+    const oldV2 = before.encrypt(v2, scope, new Date());
+    const rotated = encryption(2, [{ version: 1, key: oldKey }, { version: 2, key: newKey }]);
+    expect(rotated.decrypt(historical, scope)).toEqual(cancel);
+    expect(rotated.decrypt(oldV2, scope)).toEqual(v2);
+    const newV2 = rotated.encrypt(v2, scope, new Date());
+    expect(newV2).toMatchObject({ schemaVersion: 2, keyVersion: 2 });
+    expect(rotated.decrypt(newV2, scope)).toEqual(v2);
+  });
+
+  it('authenticates the V2 provenance bytes and rejects noncanonical revisions', () => {
+    const service = encryption(1, [{ version: 1, key: oldKey }]);
+    const envelope = service.encrypt(v2, scope, new Date());
+    const revisionOffset = JSON.stringify(webhookSnapshotV2Schema.parse(v2)).indexOf(v2.provenance.accountCredentialRevision);
+    expect(revisionOffset).toBeGreaterThan(0);
+    const ciphertext = Buffer.from(envelope.ciphertext);
+    ciphertext[revisionOffset] ^= '9'.charCodeAt(0) ^ '8'.charCodeAt(0);
+    expect(() => service.decrypt({ ...envelope, ciphertext }, scope)).toThrow(/unauthenticated/);
+    expect(() => service.decrypt({ ...envelope, schemaVersion: 1 }, scope)).toThrow(/unauthenticated/);
+    for (const value of ['0', '01', '-1', '1e2', '9223372036854775808', 3]) {
+      expect(() => service.encrypt({
+        ...v2, provenance: { ...v2.provenance, accountCredentialRevision: value as string },
+      }, scope, new Date())).toThrow(/unauthenticated/);
+    }
+  });
+
+  it('matches the calculated V2 overhead and enforces the exact ciphertext boundary', () => {
+    const maximumRevision = '9223372036854775807';
+    const externalRoomId = '\u0800'.repeat(150);
+    const externalRatePlanId = '\u0801'.repeat(150);
+    const mapping = {
+      id: randomUUID(), revision: maximumRevision, status: 'INACTIVE' as const,
+      roomTypeId: randomUUID(), roomTypeRevision: maximumRevision, roomTypeActive: false,
+    };
+    const roomEvidence = {
+      externalRoomId, identityRevision: maximumRevision, mapping,
+      ratePlan: {
+        externalRatePlanId, identityRevision: maximumRevision,
+        mapping: {
+          ...mapping, ratePlanId: randomUUID(), ratePlanRevision: maximumRevision,
+          ratePlanActive: false, ratePlanRoomTypeId: mapping.roomTypeId,
+        },
+      },
+    };
+    const days = Array.from({ length: 200 }, (_, index) => new Date(Date.UTC(2027, 0, index + 1)).toISOString().slice(0, 10));
+    const room = {
+      externalRoomId, externalRatePlanId, quantity: 1, adults: 1, children: 0,
+      nightlyAmounts: Object.fromEntries(days.map((day) => [day, '0.00'])),
+    };
+    const externalPropertyId = externalRoomId;
+    const snapshot = {
+      schemaVersion: 2,
+      event: {
+        schemaVersion: 1, eventType: 'NEW', externalPropertyId, externalEventId: null,
+        externalReservationId: 'reservation', checkInDate: '2027-01-01', checkOutDate: '2027-07-20',
+        currency: 'INR', totalAmount: '0.00', rooms: Array.from({ length: 50 }, () => ({ ...room })),
+      },
+      provenance: {
+        accountCredentialRevision: maximumRevision, tenantRevision: maximumRevision,
+        provider: {
+          ...v2.provenance.provider, revision: maximumRevision, adapterId: 'a'.repeat(64),
+          adapterVersion: `${'1'.repeat(28)}.1.1`,
+        },
+        propertyMapping: {
+          ...v2.provenance.propertyMapping, externalPropertyId, revision: maximumRevision, propertyRevision: maximumRevision,
+        },
+        rooms: Array.from({ length: 50 }, () => roomEvidence),
+      },
+    } satisfies WebhookSnapshotV2;
+    const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+    expect(bytes(roomEvidence)).toBe(1666);
+    expect(bytes(snapshot) - bytes(snapshot.event)).toBe(84_464);
+    let spare = OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES - bytes(snapshot);
+    snapshot.event.rooms = snapshot.event.rooms.map((entry) => ({
+      ...entry,
+      nightlyAmounts: Object.fromEntries(days.map((day) => {
+        const extra = Math.min(spare, 9);
+        spare -= extra;
+        return [day, extra ? `${'1'.repeat(extra + 1)}.00` : '0.00'];
+      })),
+    }));
+    expect(spare).toBe(0);
+    const service = encryption(1, [{ version: 1, key: oldKey }]);
+    const receivedAt = new Date();
+    const envelope = service.encrypt(snapshot, scope, receivedAt);
+    expect(envelope.ciphertext.length).toBe(OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES);
+    expect(service.decrypt(envelope, scope)).toEqual(snapshot);
+    snapshot.event.externalReservationId += 'x';
+    expect(() => service.encrypt(snapshot, scope, receivedAt)).toThrow('OTA webhook snapshot is too large');
+    const oversized = Buffer.concat([envelope.ciphertext, Buffer.alloc(1)]);
+    expect(() => service.decrypt({ ...envelope, ciphertext: oversized }, scope)).toThrow(/unauthenticated/);
   });
 
   it('rejects ciphertext and tag tampering, changed AAD, unknown versions, and expired envelopes', () => {

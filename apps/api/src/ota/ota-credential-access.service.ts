@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CredentialHandle } from './adapters/core/credential-handle';
 import { OtaAdapterError } from './adapters/core/ota-adapter-error';
@@ -33,8 +34,10 @@ export class OtaCredentialAccessService {
     private readonly encryption: CredentialEncryptionService,
   ) {}
 
-  async openCredentials(scope: OtaAccountScope, revision?: OtaCredentialRevision): Promise<CredentialHandle> {
-    const account = await this.prisma.otaChannelAccount.findFirst({
+  async openCredentials(
+    scope: OtaAccountScope, revision?: OtaCredentialRevision, db: Prisma.TransactionClient = this.prisma,
+  ): Promise<CredentialHandle> {
+    const account = await db.otaChannelAccount.findFirst({
       where: { id: scope.accountId, tenantId: scope.tenantId, propertyId: scope.propertyId, ...revision },
       select: {
         id: true,

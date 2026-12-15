@@ -41,6 +41,7 @@ function setup(options: {
   accountFound?: boolean;
 } = {}) {
   const tx = {
+    $queryRaw: jest.fn().mockResolvedValue([{ id: 'account-1' }]),
     $executeRaw: jest.fn().mockResolvedValue(1),
     otaPropertyMapping: {
       findUnique: jest.fn().mockResolvedValue(options.existing ?? null),

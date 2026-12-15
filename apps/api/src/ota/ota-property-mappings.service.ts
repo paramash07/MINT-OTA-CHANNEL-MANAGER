@@ -1,3 +1,4 @@
+import { lockOtaMappingScope, runOtaMappingTransaction } from './ota-mapping-transaction';
 import {
   BadRequestException,
   ConflictException,
@@ -97,12 +98,13 @@ export class OtaPropertyMappingsService {
 
     let result: PropertyMappingWriteResult;
     try {
-      result = await this.prisma.$transaction((tx) =>
-        this.upsertInTx(tx, tenant, propertyId, account, {
+      result = await runOtaMappingTransaction(this.prisma, async (tx) => {
+        await lockOtaMappingScope(tx, { tenantId: tenant.tenantId, propertyId, accountId });
+        return this.upsertInTx(tx, tenant, propertyId, account, {
           externalPropertyId: dto.externalPropertyId,
           externalPropertyName: dto.externalPropertyName ?? null,
-        }),
-      );
+        });
+      });
     } catch (error) {
       this.rethrowUniqueViolation(error);
       throw error;
@@ -115,7 +117,9 @@ export class OtaPropertyMappingsService {
   /**
    * The single write path for property mappings, shared by the mapping API and the
    * OTA account API. Callers must have verified tenant/property/account access and
-   * called assertCanWriteMappings, and must call recordUpsertAudit after commit.
+   * called assertCanWriteMappings. The transaction must hold the tenant and property
+   * key-share locks and either lock or create the account before calling this method.
+   * Call recordUpsertAudit after commit.
    *
    * `externalPropertyName: undefined` keeps the stored name; `null` clears it.
    * Status is never changed for an existing mapping (no silent reactivation).
@@ -262,7 +266,8 @@ export class OtaPropertyMappingsService {
 
     let result: { mapping: MappingWithAccount; previousStatus: string };
     try {
-      result = await this.prisma.$transaction(async (tx) => {
+      result = await runOtaMappingTransaction(this.prisma, async (tx) => {
+        await lockOtaMappingScope(tx, { tenantId: tenant.tenantId, propertyId, accountId });
         const existing = await tx.otaPropertyMapping.findUnique({
           where: {
             tenantId_accountId_propertyId: {

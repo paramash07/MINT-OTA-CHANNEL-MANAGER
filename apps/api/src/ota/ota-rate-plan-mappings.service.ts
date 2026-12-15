@@ -1,3 +1,4 @@
+import { lockOtaMappingScope, runOtaMappingTransaction } from './ota-mapping-transaction';
 import {
   BadRequestException,
   ConflictException,
@@ -139,7 +140,8 @@ export class OtaRatePlanMappingsService {
       changed: boolean;
     };
     try {
-      result = await this.prisma.$transaction(async (tx) => {
+      result = await runOtaMappingTransaction(this.prisma, async (tx) => {
+        await lockOtaMappingScope(tx, { tenantId: tenant.tenantId, propertyId, accountId });
         const existing = await tx.otaRatePlanMapping.findUnique({
           where: {
             tenantId_accountId_roomTypeId_ratePlanId: {
@@ -260,7 +262,8 @@ export class OtaRatePlanMappingsService {
 
     let result: { mapping: RatePlanMappingWithRelations; previousStatus: string };
     try {
-      result = await this.prisma.$transaction(async (tx) => {
+      result = await runOtaMappingTransaction(this.prisma, async (tx) => {
+        await lockOtaMappingScope(tx, { tenantId: tenant.tenantId, propertyId, accountId });
         const existing = await tx.otaRatePlanMapping.findUnique({
           where: {
             tenantId_accountId_roomTypeId_ratePlanId: {
@@ -427,11 +430,6 @@ export class OtaRatePlanMappingsService {
     if (error.code === 'P2003') {
       throw new ConflictException(
         'The room type needs a room mapping on this OTA account before rate-plan mappings can be created',
-      );
-    }
-    if (error.code === 'P2034') {
-      throw new ConflictException(
-        'The rate-plan mapping was changed concurrently; retry the request',
       );
     }
   }

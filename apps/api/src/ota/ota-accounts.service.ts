@@ -17,6 +17,7 @@ import {
   UpdateOtaChannelAccountDto,
   UpdateOtaCredentialsDto,
 } from './dto/ota-accounts.dto';
+import { lockOtaMappingParents, lockOtaMappingScope, runOtaMappingTransaction } from './ota-mapping-transaction';
 import {
   OtaPropertyMappingsService,
   PropertyMappingWriteResult,
@@ -125,7 +126,8 @@ export class OtaAccountsService {
     let account;
     let mappingResult: PropertyMappingWriteResult | undefined;
     try {
-      account = await this.prisma.$transaction(async (tx) => {
+      account = await runOtaMappingTransaction(this.prisma, async (tx) => {
+        await lockOtaMappingParents(tx, { tenantId: tenant.tenantId, propertyId });
         const created = await tx.otaChannelAccount.create({
           data: {
             id: accountId,
@@ -234,19 +236,21 @@ export class OtaAccountsService {
 
     // Mapping changes go through the shared write path: duplicate checks apply and
     // an INACTIVE mapping stays INACTIVE (use the property-mapping activate API).
-    const mappingResult = await this.prisma.$transaction(async (tx) => {
-      const result = mappingRequested
-        ? await this.propertyMappings.upsertInTx(
-            tx,
-            tenant,
-            propertyId,
-            { id: accountId, providerId: account.providerId },
-            {
-              externalPropertyId: dto.externalPropertyId,
-              externalPropertyName: dto.externalPropertyName,
-            },
-          )
-        : undefined;
+    const mappingResult = await runOtaMappingTransaction(this.prisma, async (tx) => {
+      let result: PropertyMappingWriteResult | undefined;
+      if (mappingRequested) {
+        await lockOtaMappingScope(tx, { tenantId: tenant.tenantId, propertyId, accountId });
+        result = await this.propertyMappings.upsertInTx(
+          tx,
+          tenant,
+          propertyId,
+          { id: accountId, providerId: account.providerId },
+          {
+            externalPropertyId: dto.externalPropertyId,
+            externalPropertyName: dto.externalPropertyName,
+          },
+        );
+      }
       await tx.otaChannelAccount.update({
         where: { id: accountId },
         data: { updatedAt: new Date() },

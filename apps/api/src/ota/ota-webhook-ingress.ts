@@ -1,8 +1,9 @@
 import { INestApplication } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
 import { OtaWebhookError, OtaWebhookService } from './ota-webhook.service';
+import { OTA_WEBHOOK_MAX_BYTES } from './ota-webhook-limits';
 
-export const OTA_WEBHOOK_MAX_BYTES = 256 * 1024;
+export { OTA_WEBHOOK_MAX_BYTES } from './ota-webhook-limits';
 const MAX_HEADER_FIELDS = 64;
 const BODY_TIMEOUT_MS = 10_000;
 const WINDOW_MS = 60_000;

@@ -971,3 +971,17 @@ model OtaReservationBinding {
   @@unique([tenantId, propertyId, reservationId], map: "ota_reservation_bindings_reservation_key")
   @@map("ota_reservation_bindings")
 }
+
+/// PostgreSQL maintains this tombstone ledger through mapping DML triggers.
+model OtaInboundMappingRevision {
+  tenantId   String @db.Uuid
+  propertyId String @db.Uuid
+  accountId  String @db.Uuid
+  kind       String @db.VarChar(9)
+  externalId String @db.VarChar(150)
+  revision   BigInt
+
+  @@id([tenantId, propertyId, accountId, kind, externalId])
+  @@ignore
+  @@map("ota_inbound_mapping_revisions")
+}

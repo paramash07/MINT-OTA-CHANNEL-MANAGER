@@ -75,6 +75,7 @@ function setup(
   const statusRow = (status: string | null | undefined) =>
     status === null ? null : { status: status ?? 'ACTIVE' };
   const tx = {
+    $queryRaw: jest.fn().mockResolvedValue([{ id: 'account-1' }]),
     otaRatePlanMapping: {
       findUnique: jest.fn().mockResolvedValue(options.existing ?? null),
       findFirst: jest
@@ -332,12 +333,11 @@ describe('OtaRatePlanMappingsService', () => {
     expect(audit.record).not.toHaveBeenCalled();
   });
 
-  it('maps database races and foreign-key failures to 409, never a 500', async () => {
+  it('maps duplicate mappings and foreign-key failures to 409', async () => {
     const cases: Array<[string, Overrides, RegExp]> = [
       ['P2002', { target: ['tenantId', 'accountId', 'externalRatePlanId'] }, /external rate plan ID/],
       ['P2002', { target: ['tenantId', 'accountId', 'roomTypeId', 'ratePlanId'] }, /already exists/],
       ['P2003', {}, /needs a room mapping/],
-      ['P2034', {}, /changed concurrently/],
     ];
     for (const [code, meta, message] of cases) {
       const { service, tx } = setup();
@@ -352,6 +352,29 @@ describe('OtaRatePlanMappingsService', () => {
       await expect(attempt).rejects.toBeInstanceOf(ConflictException);
       await expect(attempt).rejects.toThrow(message);
     }
+  });
+
+  it.each([
+    ['P2034', undefined], ['P2010', '40P01'], ['P2010', '55P03'], ['P2010', '40001'],
+  ])('returns a retryable 503 for database concurrency errors (%s %s)', async (code, sqlState) => {
+    const { service, tx, audit } = setup();
+    tx.otaRatePlanMapping.create.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('db error', {
+      code, clientVersion: 'test', meta: { code: sqlState },
+    }));
+    await expect(upsert(service, { externalRatePlanId: 'x' })).rejects.toMatchObject({
+      response: expect.objectContaining({ statusCode: 503, error: 'OTA_MAPPING_RETRY' }),
+    });
+    expect(tx.otaRatePlanMapping.create).toHaveBeenCalledTimes(1);
+    expect(audit.record).not.toHaveBeenCalled();
+  });
+
+  it('propagates unrelated database errors without a retry response', async () => {
+    const { service, tx } = setup();
+    const failure = new Prisma.PrismaClientKnownRequestError('db error', {
+      code: 'P2010', clientVersion: 'test', meta: { code: '22000' },
+    });
+    tx.otaRatePlanMapping.create.mockRejectedValueOnce(failure);
+    await expect(upsert(service, { externalRatePlanId: 'x' })).rejects.toBe(failure);
   });
 
   it('updates an inactive mapping without reactivating it or re-checking prerequisites', async () => {

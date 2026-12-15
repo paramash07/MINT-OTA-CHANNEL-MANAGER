@@ -1,6 +1,7 @@
-process.env.DATABASE_URL =
-  process.env.DATABASE_URL ||
-  'postgresql://mint_user:mint_dev_password@localhost:5432/mint_ota_db?schema=public';
+import { requireIsolatedWebhookDatabase } from './isolated-webhook-database';
+
+const isolatedDatabase = requireIsolatedWebhookDatabase(process.env.DATABASE_URL);
+process.env.DATABASE_URL = isolatedDatabase.url;
 
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 
@@ -13,20 +14,25 @@ import { INestApplication, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
-import { OtaProviderCode } from '@prisma/client';
+import { OtaProviderCode, PrismaClient } from '@prisma/client';
+import { UserRole } from '@mint/shared';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { createProductionAdapters } from '../src/ota/adapters/providers';
 import { OtaAdapterRegistry } from '../src/ota/adapters/ota-adapter-registry';
 import { MockOtaAdapter } from '../src/ota/adapters/testing/mock-ota.adapter';
 import { CredentialEncryptionService } from '../src/ota/credential-encryption.service';
-import { OtaCredentialAccessService } from '../src/ota/ota-credential-access.service';
+import { OtaAccountScope, OtaCredentialAccessService } from '../src/ota/ota-credential-access.service';
+import { OtaAccountsService } from '../src/ota/ota-accounts.service';
+import { OtaRoomMappingsService } from '../src/ota/ota-room-mappings.service';
+import { OtaRatePlanMappingsService } from '../src/ota/ota-rate-plan-mappings.service';
 import { OtaMappingResolverService } from '../src/ota/ota-mapping-resolver.service';
 import { OtaSyncRecorderService } from '../src/ota/ota-sync-recorder.service';
 import {
   OtaWebhookPayloadEncryptionService, WEBHOOK_PAYLOAD_RETENTION_MS,
 } from '../src/ota/ota-webhook-payload-encryption.service';
 import { OTA_WEBHOOK_MAX_BYTES, registerOtaWebhookIngress } from '../src/ota/ota-webhook-ingress';
+import { OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES } from '../src/ota/ota-webhook-limits';
 import { OtaSyncProcessorService } from '../src/ota/sync/ota-sync-processor.service';
 import { OtaSyncRelayService } from '../src/ota/sync/ota-sync-relay.service';
 import { LEASE_MS } from '../src/ota/sync/sync-timing';
@@ -99,9 +105,90 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
     return { tenantId, accountId, propertyId, externalPropertyId, mappingId: mapping.id, providerId: provider.id };
   }
 
+  async function seedMappings(account: Awaited<ReturnType<typeof seed>>) {
+    const { tenantId, propertyId, accountId } = account;
+    const room = await prisma.roomType.create({
+      data: { tenantId, propertyId, code: 'WEBHOOK', name: 'Room', totalPhysicalRooms: 3, defaultBaseRate: 100 },
+    });
+    const ratePlan = await prisma.ratePlan.create({
+      data: { tenantId, propertyId, roomTypeId: room.id, code: 'WEBHOOK', name: 'OTA rate' },
+    });
+    const roomMapping = await prisma.otaRoomMapping.create({
+      data: { tenantId, propertyId, accountId, roomTypeId: room.id, externalRoomId: 'synthetic-room', status: 'ACTIVE' },
+    });
+    const rateMapping = await prisma.otaRatePlanMapping.create({
+      data: {
+        tenantId, propertyId, accountId, roomTypeId: room.id, ratePlanId: ratePlan.id,
+        externalRatePlanId: 'synthetic-rate', status: 'INACTIVE',
+      },
+    });
+    return { room, ratePlan, roomMapping, rateMapping };
+  }
+
+  async function ledgerRevision(
+    { tenantId, propertyId, accountId }: OtaAccountScope, kind: 'ROOM' | 'RATE_PLAN', externalId: string,
+  ) {
+    const [row] = await prisma.$queryRaw<{ revision: bigint }[]>`
+      SELECT "revision" FROM "ota_inbound_mapping_revisions"
+      WHERE "tenantId" = ${tenantId}::uuid AND "propertyId" = ${propertyId}::uuid AND "accountId" = ${accountId}::uuid
+        AND "kind" = ${kind} AND "externalId" = ${externalId}
+    `;
+    return row?.revision ?? 0n;
+  }
+
+  async function seedAlternateRoomMapping({ tenantId, propertyId, accountId }: OtaAccountScope) {
+    const room = await prisma.roomType.create({
+      data: { tenantId, propertyId, code: 'ALTERNATE', name: 'Alternate room', totalPhysicalRooms: 1, defaultBaseRate: 100 },
+    });
+    return prisma.otaRoomMapping.create({
+      data: { tenantId, propertyId, accountId, roomTypeId: room.id, externalRoomId: 'alternate-room', status: 'ACTIVE' },
+    });
+  }
+
+  async function mappingOwnerToken(tenantId: string) {
+    const user = await prisma.user.create({
+      data: {
+        tenantId, role: 'TENANT_OWNER', email: randomUUID() + '@example.test',
+        passwordHash: 'unused-test-password', fullName: 'Mapping fixture owner',
+      },
+    });
+    return app.get(JwtService).sign(
+      { sub: user.id, type: 'access', tenantId, role: user.role },
+      { secret: app.get(ConfigService).getOrThrow<string>('JWT_ACCESS_SECRET') },
+    );
+  }
+
+  async function waitForBlockedSession(blockerPid: number, throughPid?: number) {
+    for (let poll = 0; poll < 80; poll += 1) {
+      const [session] = await prisma.$queryRaw<{ pid: number }[]>`
+        WITH RECURSIVE blocked(pid, path) AS (
+          SELECT ${blockerPid}::int, ARRAY[${blockerPid}::int]
+          UNION ALL
+          SELECT s.pid, b.path || s.pid
+          FROM blocked b JOIN pg_stat_activity s ON b.pid = ANY(pg_blocking_pids(s.pid))
+          WHERE NOT s.pid = ANY(b.path)
+        )
+        SELECT pid FROM blocked WHERE cardinality(path) > 1
+          AND (${throughPid ?? null}::int IS NULL OR ${throughPid ?? null}::int = ANY(path[1:cardinality(path) - 1]))
+        ORDER BY cardinality(path), pid LIMIT 1
+      `;
+      if (session) return session.pid;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Expected a PostgreSQL session to wait for ${blockerPid}${throughPid ? ` through ${throughPid}` : ''}`);
+  }
+
   let scope: Awaited<ReturnType<typeof seed>>;
 
   beforeAll(async () => {
+    const probe = new PrismaClient({ datasourceUrl: isolatedDatabase.url });
+    try {
+      const [database] = await probe.$queryRaw<{ name: string }[]>`SELECT current_database() AS name`;
+      if (database.name !== isolatedDatabase.databaseName) throw new Error('Webhook E2E database name mismatch');
+      console.info(`Webhook E2E isolated database ${database.name}`);
+    } finally {
+      await probe.$disconnect();
+    }
     app = await start(registry);
     prisma = app.get(PrismaService);
     encryption = app.get(CredentialEncryptionService);
@@ -312,7 +399,10 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
       where: { accountId: scope.accountId, payloadHash: digest(body) },
     });
     expect(stored).toMatchObject({ signatureValid: true, status: 'QUEUED', eventType: 'RESERVATION_NEW' });
-    expect(await prisma.otaWebhookPayload.count({ where: { eventId: stored.id } })).toBe(1);
+    expect(await prisma.otaWebhookPayload.count({ where: { eventId: stored.id, schemaVersion: 2 } })).toBe(1);
+    expect(await prisma.$queryRaw`
+      SELECT "inboundReceiptId", "inboundAccountId" FROM "ota_sync_jobs" WHERE "entityId" = ${stored.id}
+    `).toEqual([{ inboundReceiptId: stored.id, inboundAccountId: scope.accountId }]);
     expect(await prisma.otaSyncJob.findFirstOrThrow({ where: { entityId: stored.id, accountId: scope.accountId } }))
       .toMatchObject({ direction: 'INBOUND', entityType: 'RESERVATION', status: 'QUEUED', attemptCount: 0, payloadHash: digest(body) });
   });
@@ -358,6 +448,557 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
     }
     expect((await delivery).status).toBe(401);
     expect(await counts(account.accountId)).toEqual({ events: 0, jobs: 0 });
+  });
+
+  it.each(['credential revision', 'property mapping', 'room mapping', 'rate mapping', 'room target', 'rate target', 'missing mapping'] as const)(
+    'rejects a %s change after authentication even if its fields are restored',
+    async (changed) => {
+      const account = await seed();
+      const mappings = changed === 'missing mapping' ? undefined : await seedMappings(account);
+      const entered = gate();
+      const proceed = gate();
+      const parse = webhook.parseWebhook.bind(webhook);
+      jest.spyOn(webhook, 'parseWebhook').mockImplementationOnce(async (input) => {
+        const parsed = await parse(input);
+        entered.release();
+        await proceed.promise;
+        return parsed;
+      });
+      const fields = event({ externalPropertyId: account.externalPropertyId });
+      const body = JSON.stringify({
+        ...fields, rooms: fields.rooms.map((room) => ({ ...room, externalRatePlanId: 'synthetic-rate' })),
+      });
+      const pending = deliver(body, account.accountId).then((response) => response);
+      try {
+        await Promise.race([entered.promise, pending.then(() => { throw new Error('Delivery did not reach verification'); })]);
+        switch (changed) {
+          case 'credential revision':
+            await prisma.otaChannelAccount.update({ where: { id: account.accountId }, data: { credentialsUpdatedAt: new Date() } });
+            await prisma.otaChannelAccount.update({ where: { id: account.accountId }, data: { credentialsUpdatedAt: null } });
+            break;
+          case 'property mapping':
+            await prisma.otaPropertyMapping.update({ where: { id: account.mappingId }, data: { status: 'INACTIVE' } });
+            await prisma.otaPropertyMapping.update({ where: { id: account.mappingId }, data: { status: 'ACTIVE' } });
+            break;
+          case 'room mapping':
+            await prisma.otaRoomMapping.update({ where: { id: mappings!.roomMapping.id }, data: { status: 'INACTIVE' } });
+            await prisma.otaRoomMapping.update({ where: { id: mappings!.roomMapping.id }, data: { status: 'ACTIVE' } });
+            break;
+          case 'rate mapping':
+            await prisma.otaRatePlanMapping.update({ where: { id: mappings!.rateMapping.id }, data: { status: 'ACTIVE' } });
+            await prisma.otaRatePlanMapping.update({ where: { id: mappings!.rateMapping.id }, data: { status: 'INACTIVE' } });
+            break;
+          case 'room target':
+            await prisma.roomType.update({ where: { id: mappings!.room.id }, data: { isActive: false } });
+            await prisma.roomType.update({ where: { id: mappings!.room.id }, data: { isActive: true } });
+            break;
+          case 'rate target':
+            await prisma.ratePlan.update({ where: { id: mappings!.ratePlan.id }, data: { isActive: false } });
+            await prisma.ratePlan.update({ where: { id: mappings!.ratePlan.id }, data: { isActive: true } });
+            break;
+          case 'missing mapping':
+            await seedMappings(account);
+            break;
+        }
+      } finally {
+        proceed.release();
+      }
+      expect((await pending)).toMatchObject({ status: 401, body: { code: 'OTA_WEBHOOK_UNAUTHORIZED' } });
+      expect(await counts(account.accountId)).toEqual({ events: 0, jobs: 0 });
+      expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(0);
+    },
+  );
+
+  it.each([
+    'room inserted and deleted', 'rate inserted and deleted', 'room deleted and recreated',
+    'room renamed and restored', 'rate renamed and restored', 'mapping moved and restored',
+  ] as const)(
+    'rejects signed ingress when the catalog changes during authentication (%s)',
+    async (scenario) => {
+      const account = await seed();
+      const fixture = scenario === 'room inserted and deleted' ? undefined : await seedMappings(account);
+      let otherAccountId: string | undefined;
+      if (scenario === 'mapping moved and restored' && fixture) {
+        const provider = await prisma.otaProvider.findUniqueOrThrow({ where: { code: 'EXPEDIA' } });
+        const { id } = await prisma.otaChannelAccount.create({
+          data: { tenantId: account.tenantId, propertyId: account.propertyId, providerId: provider.id },
+        });
+        await prisma.$executeRaw`UPDATE "ota_room_mappings" SET "accountId" = ${id}::uuid WHERE id = ${fixture.roomMapping.id}::uuid`;
+        otherAccountId = id;
+      }
+      const raceApp = await start(registry);
+      const entered = gate();
+      const proceed = gate();
+      const parse = webhook.parseWebhook.bind(webhook);
+      jest.spyOn(webhook, 'parseWebhook').mockImplementationOnce(async (input) => {
+        const parsed = await parse(input);
+        entered.release();
+        await proceed.promise;
+        return parsed;
+      });
+      const fields = event({ externalPropertyId: account.externalPropertyId });
+      const body = JSON.stringify({
+        ...fields,
+        rooms: fields.rooms.map((entry) => {
+          if (scenario === 'rate inserted and deleted') return { ...entry, externalRatePlanId: 'new-rate' };
+          if (scenario === 'room renamed and restored') return { ...entry, externalRoomId: 'renamed-room' };
+          if (scenario === 'rate renamed and restored') return { ...entry, externalRatePlanId: 'renamed-rate' };
+          if (scenario === 'mapping moved and restored') return { ...entry, externalRatePlanId: 'synthetic-rate' };
+          return entry;
+        }),
+      });
+      const pending = deliver(body, account.accountId, signature(body), raceApp).then((response) => response);
+      try {
+        await Promise.race([entered.promise, pending.then(() => { throw new Error('Delivery did not reach verification'); })]);
+        if (scenario === 'room inserted and deleted') {
+          const { roomMapping } = await seedMappings(account);
+          await prisma.$executeRaw`DELETE FROM "ota_room_mappings" WHERE id = ${roomMapping.id}::uuid`;
+          expect(await ledgerRevision(account, 'ROOM', 'synthetic-room')).toBe(2n);
+          expect(await ledgerRevision(account, 'RATE_PLAN', 'synthetic-rate')).toBe(2n); // FK cascade
+        } else if (scenario === 'rate inserted and deleted' && fixture) {
+          const ratePlan = await prisma.ratePlan.create({
+            data: {
+              tenantId: account.tenantId, propertyId: account.propertyId, roomTypeId: fixture.room.id,
+              code: 'NEW', name: 'Transient mapped rate',
+            },
+          });
+          const rate = await prisma.otaRatePlanMapping.create({
+            data: {
+              tenantId: account.tenantId, propertyId: account.propertyId, accountId: account.accountId,
+              roomTypeId: fixture.room.id, ratePlanId: ratePlan.id, externalRatePlanId: 'new-rate',
+            },
+          });
+          await prisma.$executeRaw`DELETE FROM "ota_rate_plan_mappings" WHERE id = ${rate.id}::uuid`;
+          expect(await ledgerRevision(account, 'RATE_PLAN', 'new-rate')).toBe(2n);
+        } else if (scenario === 'room deleted and recreated' && fixture) {
+          await prisma.$executeRaw`DELETE FROM "ota_room_mappings" WHERE id = ${fixture.roomMapping.id}::uuid`;
+          await prisma.otaRoomMapping.create({ data: fixture.roomMapping });
+          expect(await ledgerRevision(account, 'ROOM', 'synthetic-room')).toBe(3n);
+        } else if (scenario === 'room renamed and restored' && fixture) {
+          await prisma.$executeRaw`UPDATE "ota_room_mappings" SET "externalRoomId" = 'renamed-room' WHERE id = ${fixture.roomMapping.id}::uuid`;
+          await prisma.$executeRaw`UPDATE "ota_room_mappings" SET "externalRoomId" = 'synthetic-room' WHERE id = ${fixture.roomMapping.id}::uuid`;
+          expect(await ledgerRevision(account, 'ROOM', 'synthetic-room')).toBe(3n);
+          expect(await ledgerRevision(account, 'ROOM', 'renamed-room')).toBe(2n);
+        } else if (scenario === 'rate renamed and restored' && fixture) {
+          await prisma.$executeRaw`UPDATE "ota_rate_plan_mappings" SET "externalRatePlanId" = 'renamed-rate' WHERE id = ${fixture.rateMapping.id}::uuid`;
+          await prisma.$executeRaw`UPDATE "ota_rate_plan_mappings" SET "externalRatePlanId" = 'synthetic-rate' WHERE id = ${fixture.rateMapping.id}::uuid`;
+          expect(await ledgerRevision(account, 'RATE_PLAN', 'synthetic-rate')).toBe(3n);
+          expect(await ledgerRevision(account, 'RATE_PLAN', 'renamed-rate')).toBe(2n);
+        } else if (otherAccountId && fixture) {
+          await prisma.$executeRaw`UPDATE "ota_room_mappings" SET "accountId" = ${account.accountId}::uuid WHERE id = ${fixture.roomMapping.id}::uuid`;
+          await prisma.$executeRaw`UPDATE "ota_room_mappings" SET "accountId" = ${otherAccountId}::uuid WHERE id = ${fixture.roomMapping.id}::uuid`;
+          expect(await ledgerRevision(account, 'ROOM', 'synthetic-room')).toBe(4n);
+          expect(await ledgerRevision(account, 'RATE_PLAN', 'synthetic-rate')).toBe(4n);
+        }
+        proceed.release();
+        expect(await pending).toMatchObject({ status: 401, body: { code: 'OTA_WEBHOOK_UNAUTHORIZED' } });
+        expect(await counts(account.accountId)).toEqual({ events: 0, jobs: 0 });
+        expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(0);
+      } finally {
+        proceed.release();
+        await pending.catch(() => undefined);
+        await raceApp.close();
+      }
+    },
+  );
+
+  it('keeps evidence for both sides of direct SQL renames and account moves, including cascaded rate mappings', async () => {
+    const owner = await seed();
+    const otherTenant = await seed();
+    const { room, ratePlan, roomMapping, rateMapping } = await seedMappings(owner);
+    await seedMappings(otherTenant);
+    const user = await prisma.user.create({
+      data: { tenantId: owner.tenantId, email: randomUUID() + '@example.test', fullName: 'Mapping owner',
+        role: 'TENANT_OWNER', passwordHash: 'unused-test-password' },
+    });
+    const tenant = { tenantId: owner.tenantId, userId: user.id, role: UserRole.TENANT_OWNER, propertyIds: [owner.propertyId] };
+    await app.get(OtaRoomMappingsService).upsertMapping(
+      tenant, owner.propertyId, owner.accountId, room.id, { externalRoomId: 'service-room' },
+    );
+    await app.get(OtaRatePlanMappingsService).upsertMapping(
+      tenant, owner.propertyId, owner.accountId, room.id, ratePlan.id, { externalRatePlanId: 'service-rate' },
+    );
+    expect(await ledgerRevision(owner, 'ROOM', 'synthetic-room')).toBe(2n);
+    expect(await ledgerRevision(owner, 'ROOM', 'service-room')).toBe(1n);
+    expect(await ledgerRevision(owner, 'RATE_PLAN', 'synthetic-rate')).toBe(2n);
+    expect(await ledgerRevision(owner, 'RATE_PLAN', 'service-rate')).toBe(1n);
+    const provider = await prisma.otaProvider.findUniqueOrThrow({ where: { code: 'EXPEDIA' } });
+    const { id: accountId } = await prisma.otaChannelAccount.create({
+      data: { tenantId: owner.tenantId, propertyId: owner.propertyId, providerId: provider.id },
+    });
+    const moved = { ...owner, accountId };
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE "ota_room_mappings" SET "externalRoomId" = 'renamed-room' WHERE id = ${roomMapping.id}::uuid`;
+      await tx.$executeRaw`UPDATE "ota_rate_plan_mappings" SET "externalRatePlanId" = 'renamed-rate' WHERE id = ${rateMapping.id}::uuid`;
+    });
+    for (const [kind, from, to] of [
+      ['ROOM', 'service-room', 'renamed-room'], ['RATE_PLAN', 'service-rate', 'renamed-rate'],
+    ] as const) {
+      expect(await ledgerRevision(owner, kind, from)).toBe(2n);
+      expect(await ledgerRevision(owner, kind, to)).toBe(1n);
+      expect(await ledgerRevision(otherTenant, kind, kind === 'ROOM' ? 'synthetic-room' : 'synthetic-rate')).toBe(1n);
+      expect(await ledgerRevision(moved, kind, to)).toBe(0n);
+    }
+    await prisma.$executeRaw`UPDATE "ota_room_mappings" SET "accountId" = ${accountId}::uuid WHERE id = ${roomMapping.id}::uuid`;
+    expect(await ledgerRevision(owner, 'ROOM', 'renamed-room')).toBe(2n);
+    expect(await ledgerRevision(moved, 'ROOM', 'renamed-room')).toBe(1n);
+    expect(await ledgerRevision(owner, 'RATE_PLAN', 'renamed-rate')).toBe(2n);
+    expect(await ledgerRevision(moved, 'RATE_PLAN', 'renamed-rate')).toBe(1n);
+  });
+
+  it('serializes concurrent ledger increments and rolls back evidence with the mapping write', async () => {
+    const owner = await seed();
+    const { roomMapping } = await seedMappings(owner);
+    const holding = gate();
+    const release = gate();
+    let blockerPid = 0;
+    const first = prisma.$transaction(async (tx) => {
+      const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      blockerPid = session.pid;
+      await tx.otaRoomMapping.update({ where: { id: roomMapping.id }, data: { status: 'INACTIVE' } });
+      holding.release();
+      await release.promise;
+    });
+    const second = holding.promise.then(() => prisma.$transaction(async (tx) => {
+      const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      expect(session.pid).not.toBe(blockerPid);
+      await tx.otaRoomMapping.update({ where: { id: roomMapping.id }, data: { status: 'INVALID' } });
+    }));
+    try {
+      await Promise.race([holding.promise, first]);
+      await waitForBlockedSession(blockerPid);
+      expect(await ledgerRevision(owner, 'ROOM', 'synthetic-room')).toBe(1n);
+    } finally {
+      release.release();
+      await Promise.all([first, second]);
+    }
+    expect(await ledgerRevision(owner, 'ROOM', 'synthetic-room')).toBe(3n);
+    await expect(prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE "ota_room_mappings" SET "externalRoomId" = 'rolled-back' WHERE id = ${roomMapping.id}::uuid`;
+      throw new Error('Forced mapping rollback');
+    })).rejects.toThrow('Forced mapping rollback');
+    expect(await ledgerRevision(owner, 'ROOM', 'rolled-back')).toBe(0n);
+    expect(await ledgerRevision(owner, 'ROOM', 'synthetic-room')).toBe(3n);
+  });
+
+  it('returns a retryable response when a separate transaction holds a missing identity guard', async () => {
+    const owner = await seed();
+    const raceApp = await start(registry);
+    const holding = gate();
+    const release = gate();
+    const key = [{
+      tenantId: owner.tenantId, propertyId: owner.propertyId, accountId: owner.accountId,
+      kind: 'ROOM', externalId: 'synthetic-room',
+    }];
+    const writer = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM "lock_ota_inbound_mapping_keys"(${JSON.stringify(key)}::jsonb)`;
+      holding.release();
+      await release.promise;
+    });
+    const body = JSON.stringify(event({ externalPropertyId: owner.externalPropertyId }));
+    try {
+      await Promise.race([holding.promise, writer]);
+      await deliver(body, owner.accountId, signature(body), raceApp).expect(503, { code: 'OTA_WEBHOOK_RETRY' });
+      expect(await counts(owner.accountId)).toEqual({ events: 0, jobs: 0 });
+      expect(await prisma.otaWebhookPayload.count({ where: { accountId: owner.accountId } })).toBe(0);
+      release.release();
+      await writer;
+      await deliver(body, owner.accountId, signature(body), raceApp).expect(202);
+    } finally {
+      release.release();
+      await writer;
+      await raceApp.close();
+    }
+  });
+
+  it('does not wait on an unrelated room mapping row in the same account', async () => {
+    const owner = await seed();
+    const unrelated = await seedMappings(owner);
+    const raceApp = await start(registry);
+    const holding = gate();
+    const release = gate();
+    const writer = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "ota_room_mappings" WHERE id = ${unrelated.roomMapping.id}::uuid FOR UPDATE`;
+      holding.release();
+      await release.promise;
+    });
+    const fields = event({ externalPropertyId: owner.externalPropertyId });
+    const body = JSON.stringify({ ...fields, rooms: fields.rooms.map((room) => ({ ...room, externalRoomId: 'unrelated-to-held-row' })) });
+    try {
+      await Promise.race([holding.promise, writer]);
+      await deliver(body, owner.accountId, signature(body), raceApp).expect(202);
+      expect(await counts(owner.accountId)).toEqual({ events: 1, jobs: 1 });
+    } finally {
+      release.release();
+      await writer;
+      await raceApp.close();
+    }
+  });
+
+  it.each(['property cascade', 'mapping advisory'] as const)(
+    'reproduces the original blocking %s lock protocol as a PostgreSQL deadlock',
+    async (scenario) => {
+      const owner = await seed();
+      const { roomMapping } = await seedMappings(owner);
+      const alternate = await seedAlternateRoomMapping(owner);
+      const writerReady = gate();
+      const closeCycle = gate();
+      let writerPid = 0;
+      const writer = prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SET LOCAL lock_timeout = '3s'`;
+        const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+        writerPid = session.pid;
+        if (scenario === 'property cascade') {
+          await tx.$queryRaw`SELECT id FROM "properties" WHERE id = ${owner.propertyId}::uuid FOR UPDATE`;
+        } else {
+          await tx.$executeRaw`UPDATE "ota_room_mappings" SET "externalRoomId" = 'newly-mapped' WHERE id = ${alternate.id}::uuid`;
+        }
+        writerReady.release();
+        await closeCycle.promise;
+        if (scenario === 'property cascade') {
+          await tx.$executeRaw`DELETE FROM "properties" WHERE id = ${owner.propertyId}::uuid`;
+        } else {
+          await tx.$executeRaw`UPDATE "ota_room_mappings" SET "status" = 'INACTIVE' WHERE id = ${roomMapping.id}::uuid`;
+        }
+      }, { timeout: 7000 });
+      const legacyIngress = writerReady.promise.then(() => prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SET LOCAL lock_timeout = '3s'`;
+        const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+        expect(session.pid).not.toBe(writerPid);
+        await tx.$queryRaw`SELECT id FROM "ota_channel_accounts" WHERE id = ${owner.accountId}::uuid FOR UPDATE`;
+        if (scenario === 'property cascade') {
+          await tx.$queryRaw`SELECT id FROM "properties" WHERE id = ${owner.propertyId}::uuid FOR SHARE`;
+        } else {
+          await tx.$queryRaw`SELECT id FROM "ota_room_mappings" WHERE id = ${roomMapping.id}::uuid FOR SHARE`;
+          const keys = [{ ...owner, kind: 'ROOM', externalId: 'newly-mapped' }];
+          await tx.$queryRaw`SELECT 1 FROM "lock_ota_inbound_mapping_keys"(${JSON.stringify(keys)}::jsonb)`;
+        }
+      }, { timeout: 7000 }));
+      const results = Promise.allSettled([writer, legacyIngress]);
+      try {
+        await Promise.race([writerReady.promise, writer]);
+        await waitForBlockedSession(writerPid);
+      } finally {
+        closeCycle.release();
+        await results;
+      }
+      const outcomes = await results;
+      expect(outcomes.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
+      expect(outcomes.filter(({ status }) => status === 'rejected')).toEqual([
+        { status: 'rejected', reason: expect.objectContaining({ code: 'P2010', meta: expect.objectContaining({ code: '40P01' }) }) },
+      ]);
+    },
+  );
+
+  it.each(['property cascade', 'mapping advisory', 'mapping row'] as const)(
+    'returns a retry without waiting under direct SQL contention (%s)',
+    async (scenario) => {
+      const owner = await seed();
+      const { roomMapping } = await seedMappings(owner);
+      const alternate = await seedAlternateRoomMapping(owner);
+      const raceApp = await start(registry);
+      const holding = gate();
+      const release = gate();
+      let writerPid = 0;
+      const writer = prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SET LOCAL lock_timeout = '3s'`;
+        const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+        writerPid = session.pid;
+        if (scenario === 'property cascade') {
+          await tx.$queryRaw`SELECT id FROM "properties" WHERE id = ${owner.propertyId}::uuid FOR UPDATE`;
+        } else if (scenario === 'mapping advisory') {
+          await tx.$executeRaw`UPDATE "ota_room_mappings" SET "externalRoomId" = 'newly-mapped' WHERE id = ${alternate.id}::uuid`;
+        } else {
+          await tx.$queryRaw`SELECT id FROM "ota_room_mappings" WHERE id = ${roomMapping.id}::uuid FOR UPDATE`;
+        }
+        holding.release();
+        await release.promise;
+        if (scenario === 'property cascade') {
+          await tx.$executeRaw`DELETE FROM "properties" WHERE id = ${owner.propertyId}::uuid`;
+        } else {
+          await tx.$executeRaw`UPDATE "ota_room_mappings" SET "status" = 'INACTIVE' WHERE id = ${roomMapping.id}::uuid`;
+        }
+      }, { timeout: 7000 });
+      const fields = event({ externalPropertyId: owner.externalPropertyId });
+      const body = JSON.stringify(scenario === 'mapping advisory' ? {
+        ...fields, totalAmount: '0.24', rooms: [...fields.rooms, { ...fields.rooms[0], externalRoomId: 'newly-mapped' }],
+      } : fields);
+      try {
+        await Promise.race([holding.promise, writer]);
+        await Promise.race([
+          deliver(body, owner.accountId, signature(body), raceApp).expect(503, { code: 'OTA_WEBHOOK_RETRY' }),
+          waitForBlockedSession(writerPid).then(() => { throw new Error('Ingress entered a PostgreSQL lock wait'); }),
+        ]);
+        expect(await counts(owner.accountId)).toEqual({ events: 0, jobs: 0 });
+        expect(await prisma.otaWebhookPayload.count({ where: { accountId: owner.accountId } })).toBe(0);
+        release.release();
+        await writer;
+        expect(await ledgerRevision(owner, 'ROOM', 'synthetic-room')).toBe(2n);
+        if (scenario === 'mapping advisory') {
+          expect(await ledgerRevision(owner, 'ROOM', 'newly-mapped')).toBe(1n);
+          expect(await ledgerRevision(owner, 'ROOM', 'alternate-room')).toBe(2n);
+        }
+        await deliver(body, owner.accountId, signature(body), raceApp).expect(scenario === 'property cascade' ? 401 : 202);
+      } finally {
+        release.release();
+        await writer;
+        await raceApp.close();
+      }
+    },
+  );
+
+  it('takes the account lock before account settings can lock a mapping while ingress contends', async () => {
+    const owner = await seed();
+    const user = await prisma.user.create({
+      data: {
+        tenantId: owner.tenantId, email: randomUUID() + '@example.test', fullName: 'Test owner',
+        role: 'TENANT_OWNER', passwordHash: 'unused-test-password',
+      },
+    });
+    const raceApp = await start(registry);
+    const holding = gate();
+    const release = gate();
+    let blockerPid = 0;
+    const blocker = prisma.$transaction(async (tx) => {
+      const [session] = await tx.$queryRaw<{ pid: number }[]>`
+        SELECT pg_backend_pid() AS pid FROM "ota_channel_accounts" WHERE id = ${owner.accountId}::uuid FOR UPDATE
+      `;
+      blockerPid = session.pid;
+      holding.release();
+      await release.promise;
+    });
+    const body = JSON.stringify(event({ externalPropertyId: owner.externalPropertyId }));
+    let settings: ReturnType<OtaAccountsService['updateAccount']> | undefined;
+    let ingress: Promise<{ status: number }> | undefined;
+    try {
+      await Promise.race([holding.promise, blocker]);
+      settings = app.get(OtaAccountsService).updateAccount({
+        tenantId: owner.tenantId, userId: user.id, role: UserRole.TENANT_OWNER, propertyIds: [owner.propertyId],
+      }, owner.propertyId, owner.accountId, { externalPropertyName: 'Updated account mapping name' });
+      const settingsPid = await Promise.race([
+        waitForBlockedSession(blockerPid), settings.then(() => { throw new Error('Settings bypassed the lock'); }),
+      ]);
+      // The old mapping-first order held this row while blocked on the account.
+      expect(await prisma.$queryRaw`
+        SELECT id FROM "ota_property_mappings" WHERE id = ${owner.mappingId}::uuid FOR UPDATE NOWAIT
+      `).toEqual([{ id: owner.mappingId }]);
+      ingress = deliver(body, owner.accountId, signature(body), raceApp).then((response) => response);
+      // PostgreSQL queues ingress behind the settings session's tuple lock.
+      await Promise.race([
+        waitForBlockedSession(blockerPid, settingsPid), ingress.then(() => { throw new Error('Ingress bypassed the lock'); }),
+      ]);
+      release.release();
+      expect(await settings).toMatchObject({ id: owner.accountId });
+      expect((await ingress).status).toBe(202);
+      expect(await counts(owner.accountId)).toEqual({ events: 1, jobs: 1 });
+    } finally {
+      release.release();
+      await Promise.allSettled([blocker, settings, ingress]);
+      await raceApp.close();
+    }
+  });
+
+  it('commits a mapping API insert and a direct property cascade in PostgreSQL lock order', async () => {
+    const owner = await seed();
+    const { roomMapping, rateMapping } = await seedMappings(owner);
+    await prisma.otaPropertyMapping.delete({ where: { id: owner.mappingId } });
+    const token = await mappingOwnerToken(owner.tenantId);
+    const path = `/api/v1/properties/${owner.propertyId}/ota/accounts/${owner.accountId}/property-mapping`;
+    const putMapping = () => request(app.getHttpServer()).put(path)
+      .set('Authorization', 'Bearer ' + token).send({ externalPropertyId: owner.externalPropertyId });
+    const holdAdvisory = gate();
+    const advisoryHeld = gate();
+    const startCascade = gate();
+    let advisoryPid = 0;
+    let cascadePid = 0;
+    const key = `ota-property-mapping:${owner.tenantId}:${owner.providerId}:${owner.externalPropertyId}`;
+    const advisory = prisma.$transaction(async (tx) => {
+      const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      advisoryPid = session.pid;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
+      advisoryHeld.release();
+      await holdAdvisory.promise;
+    }, { timeout: 7000 });
+    const mapping = advisoryHeld.promise.then(() => putMapping());
+    const cascade = startCascade.promise.then(() => prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL lock_timeout = '3s'`;
+      const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      cascadePid = session.pid;
+      return tx.$executeRaw`DELETE FROM "properties" WHERE id = ${owner.propertyId}::uuid`;
+    }, { timeout: 7000 }));
+    const results = Promise.allSettled([advisory, mapping, cascade]);
+    try {
+      await Promise.race([advisoryHeld.promise, advisory]);
+      const mappingPid = await Promise.race([
+        waitForBlockedSession(advisoryPid), mapping.then(() => { throw new Error('Mapping request did not wait on its advisory guard'); }),
+      ]);
+      startCascade.release();
+      const waitingPid = await Promise.race([
+        waitForBlockedSession(advisoryPid, mappingPid), cascade.then(() => { throw new Error('Cascade bypassed the mapping transaction'); }),
+      ]);
+      expect(waitingPid).toBe(cascadePid);
+      expect(await prisma.otaPropertyMapping.count({ where: { accountId: owner.accountId } })).toBe(0);
+      expect(await ledgerRevision(owner, 'ROOM', 'synthetic-room')).toBe(1n);
+      expect(await ledgerRevision(owner, 'RATE_PLAN', 'synthetic-rate')).toBe(1n);
+    } finally {
+      // Unblock the writer first and the cascading delete follows it.
+      holdAdvisory.release();
+      startCascade.release();
+      await results;
+    }
+
+    const [, mappingResult, cascadeResult] = await results;
+    expect(mappingResult).toMatchObject({ status: 'fulfilled', value: { status: 200, body: { accountId: owner.accountId } } });
+    expect(cascadeResult).toEqual({ status: 'fulfilled', value: 1 });
+    expect(await prisma.property.count({ where: { id: owner.propertyId } })).toBe(0);
+    expect(await prisma.otaChannelAccount.count({ where: { id: owner.accountId } })).toBe(0);
+    expect(await prisma.otaPropertyMapping.count({ where: { accountId: owner.accountId } })).toBe(0);
+    expect(await prisma.otaRoomMapping.count({ where: { id: roomMapping.id } })).toBe(0);
+    expect(await prisma.otaRatePlanMapping.count({ where: { id: rateMapping.id } })).toBe(0);
+    expect(await ledgerRevision(owner, 'ROOM', 'synthetic-room')).toBe(2n);
+    expect(await ledgerRevision(owner, 'RATE_PLAN', 'synthetic-rate')).toBe(2n);
+    await putMapping().expect(404);
+  });
+
+  it('returns a retryable mapping API response before taking the account lock if the property is locked', async () => {
+    const owner = await seed();
+    const room = await prisma.roomType.create({
+      data: {
+        tenantId: owner.tenantId, propertyId: owner.propertyId, code: 'RETRY', name: 'Retry room',
+        totalPhysicalRooms: 1, defaultBaseRate: 100,
+      },
+    });
+    const token = await mappingOwnerToken(owner.tenantId);
+    const path = `/api/v1/properties/${owner.propertyId}/ota/accounts/${owner.accountId}/room-mappings/${room.id}`;
+    const putMapping = () => request(app.getHttpServer()).put(path)
+      .set('Authorization', 'Bearer ' + token).send({ externalRoomId: 'retry-room' });
+    const holding = gate();
+    const release = gate();
+    const locker = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "properties" WHERE id = ${owner.propertyId}::uuid FOR UPDATE`;
+      holding.release();
+      await release.promise;
+    }, { timeout: 7000 });
+    try {
+      await Promise.race([holding.promise, locker]);
+      const unavailable = await putMapping().expect(503);
+      expect(unavailable.body).toMatchObject({ error: 'OTA_MAPPING_RETRY' });
+      expect(await prisma.$queryRaw`
+        SELECT id FROM "ota_channel_accounts" WHERE id = ${owner.accountId}::uuid FOR UPDATE NOWAIT
+      `).toEqual([{ id: owner.accountId }]);
+      expect(await prisma.otaRoomMapping.count({ where: { accountId: owner.accountId } })).toBe(0);
+      expect(await ledgerRevision(owner, 'ROOM', 'retry-room')).toBe(0n);
+    } finally {
+      release.release();
+      await locker;
+    }
+
+    const first = await putMapping().expect(200);
+    await putMapping().expect(200, first.body);
+    expect(await prisma.property.count({ where: { id: owner.propertyId } })).toBe(1);
+    expect(await prisma.otaChannelAccount.count({ where: { id: owner.accountId } })).toBe(1);
+    expect(await prisma.otaRoomMapping.count({ where: { accountId: owner.accountId } })).toBe(1);
+    expect(await ledgerRevision(owner, 'ROOM', 'retry-room')).toBe(1n);
   });
 
   it('rolls back the event when PostgreSQL rejects the job insert and permits a clean retry', async () => {
@@ -453,20 +1094,69 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
   it('uses an allowlisted encrypted snapshot and rejects a cross-scope payload foreign key', async () => {
     const account = await seed();
     const other = await seed();
+    const { room, ratePlan, roomMapping, rateMapping } = await seedMappings(account);
     const fields = event({ externalPropertyId: account.externalPropertyId, guestName: GUEST, notes: GUEST });
-    const rooms = fields.rooms.map((room) => ({ ...room, guestPhone: GUEST, paymentCard: GUEST }));
+    const normalizedRooms = fields.rooms.map((entry) => ({ ...entry, externalRatePlanId: 'synthetic-rate' }));
+    const rooms = normalizedRooms.map((entry) => ({ ...entry, guestPhone: GUEST, paymentCard: GUEST }));
     const body = JSON.stringify({ ...fields, rooms, ordering: { scheme: 'mock.sequence', value: '42', extra: GUEST } });
     await deliver(body, account.accountId.toUpperCase()).expect(202, { accepted: true });
     const receipt = await prisma.otaWebhookEvent.findFirstOrThrow({ where: { accountId: account.accountId } });
     const envelope = await prisma.otaWebhookPayload.findFirstOrThrow({ where: { eventId: receipt.id } });
     const context = { ...account, eventId: receipt.id, payloadHash: receipt.payloadHash };
     const snapshot = app.get(OtaWebhookPayloadEncryptionService).decrypt(envelope, context);
+    const [revisions] = await prisma.$queryRaw<Record<string, string>[]>`
+      SELECT a."inboundRevision"::text AS account, t."inboundRevision"::text AS tenant,
+        p."inboundRevision"::text AS property, v."inboundRevision"::text AS provider,
+        m."inboundRevision"::text AS "propertyMapping", r."inboundRevision"::text AS room,
+        rm."inboundRevision"::text AS "roomMapping", rp."inboundRevision"::text AS "ratePlan",
+        rmp."inboundRevision"::text AS "rateMapping"
+      FROM "ota_channel_accounts" a
+      JOIN "tenants" t ON t.id = a."tenantId"
+      JOIN "properties" p ON p.id = a."propertyId"
+      JOIN "ota_providers" v ON v.id = a."providerId"
+      JOIN "ota_property_mappings" m ON m."accountId" = a.id
+      JOIN "ota_room_mappings" rm ON rm."accountId" = a.id
+      JOIN "room_types" r ON r.id = rm."roomTypeId"
+      JOIN "ota_rate_plan_mappings" rmp ON rmp."accountId" = a.id
+      JOIN "rate_plans" rp ON rp.id = rmp."ratePlanId"
+      WHERE a.id = ${account.accountId}::uuid
+    `;
     expect(snapshot).toEqual({
-      schemaVersion: 1, externalPropertyId: account.externalPropertyId, externalEventId: fields.externalEventId,
-      externalReservationId: fields.externalReservationId, eventType: 'NEW',
-      ordering: { scheme: 'mock.sequence', value: '42' },
-      checkInDate: fields.checkInDate, checkOutDate: fields.checkOutDate, currency: fields.currency,
-      totalAmount: fields.totalAmount, rooms: fields.rooms,
+      schemaVersion: 2,
+      event: {
+        schemaVersion: 1, externalPropertyId: account.externalPropertyId, externalEventId: fields.externalEventId,
+        externalReservationId: fields.externalReservationId, eventType: 'NEW',
+        ordering: { scheme: 'mock.sequence', value: '42' },
+        checkInDate: fields.checkInDate, checkOutDate: fields.checkOutDate, currency: fields.currency,
+        totalAmount: fields.totalAmount, rooms: normalizedRooms,
+      },
+      provenance: {
+        accountCredentialRevision: revisions.account,
+        tenantRevision: revisions.tenant,
+        provider: {
+          id: account.providerId, code: 'BOOKING_COM', revision: revisions.provider, isActive: true,
+          adapterId: mock.descriptor.adapterId, adapterVersion: mock.descriptor.adapterVersion, integrationStatus: 'TEST_ONLY',
+        },
+        propertyMapping: {
+          id: account.mappingId, revision: revisions.propertyMapping, status: 'ACTIVE',
+          externalPropertyId: account.externalPropertyId, propertyId: account.propertyId, propertyRevision: revisions.property,
+        },
+        rooms: [{
+          externalRoomId: 'synthetic-room', identityRevision: '1',
+          mapping: {
+            id: roomMapping.id, revision: revisions.roomMapping, status: 'ACTIVE',
+            roomTypeId: room.id, roomTypeRevision: revisions.room, roomTypeActive: true,
+          },
+          ratePlan: {
+            externalRatePlanId: 'synthetic-rate', identityRevision: '1',
+            mapping: {
+              id: rateMapping.id, revision: revisions.rateMapping, status: 'INACTIVE',
+              roomTypeId: room.id, roomTypeRevision: revisions.room, roomTypeActive: true,
+              ratePlanId: ratePlan.id, ratePlanRevision: revisions.ratePlan, ratePlanActive: true, ratePlanRoomTypeId: room.id,
+            },
+          },
+        }],
+      },
     });
     expect(envelope.expiresAt.getTime() - receipt.receivedAt.getTime()).toBe(WEBHOOK_PAYLOAD_RETENTION_MS);
     expect(await prisma.otaWebhookPayload.count({ where: { eventId: receipt.id } })).toBe(1);
@@ -474,6 +1164,82 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
       data: { ...envelope, tenantId: other.tenantId, accountId: other.accountId, propertyId: other.propertyId },
     })).rejects.toMatchObject({ code: 'P2003' });
     expect(Buffer.from(envelope.ciphertext).includes(Buffer.from(GUEST))).toBe(false);
+  });
+
+  it('persists and decrypts a signed request at the ingress byte limit with complete V2 mapping evidence', async () => {
+    const owner = await seed();
+    const { room, ratePlan, roomMapping, rateMapping } = await seedMappings(owner);
+    const externalRoomId = '\u0800'.repeat(150);
+    const externalRatePlanId = '\u0801'.repeat(150);
+    await prisma.otaRoomMapping.update({ where: { id: roomMapping.id }, data: { externalRoomId } });
+    await prisma.otaRatePlanMapping.update({ where: { id: rateMapping.id }, data: { externalRatePlanId } });
+    const nightlyAmounts = Object.fromEntries(Array.from({ length: 200 }, (_, index) => [
+      new Date(Date.UTC(2027, 0, index + 1)).toISOString().slice(0, 10), '0.00',
+    ]));
+    const rooms = Array.from({ length: 50 }, () => ({
+      externalRoomId, externalRatePlanId, quantity: 1, adults: 1, children: 0, nightlyAmounts,
+    }));
+    const fields = event({
+      externalPropertyId: owner.externalPropertyId, checkInDate: '2027-01-01', checkOutDate: '2027-07-20',
+      totalAmount: '0.00', rooms,
+    });
+    const unpadded = JSON.stringify({ ...fields, notes: '' });
+    const padding = 'x'.repeat(OTA_WEBHOOK_MAX_BYTES - Buffer.byteLength(unpadded));
+    const body = JSON.stringify({ ...fields, notes: padding });
+    const oversized = JSON.stringify({ ...fields, notes: padding + 'x' });
+    expect(Buffer.byteLength(body)).toBe(OTA_WEBHOOK_MAX_BYTES);
+    expect(Buffer.byteLength(oversized)).toBe(OTA_WEBHOOK_MAX_BYTES + 1);
+    const verify = jest.spyOn(webhook, 'verifyWebhook');
+
+    await deliver(oversized, owner.accountId).expect(413, { code: 'OTA_WEBHOOK_TOO_LARGE' });
+    expect(verify).not.toHaveBeenCalled();
+    expect(await counts(owner.accountId)).toEqual({ events: 0, jobs: 0 });
+    expect(await prisma.otaWebhookPayload.count({ where: { accountId: owner.accountId } })).toBe(0);
+
+    await deliver(body, owner.accountId).expect(202, { accepted: true });
+    const receipt = await prisma.otaWebhookEvent.findFirstOrThrow({ where: { accountId: owner.accountId } });
+    const envelope = await prisma.otaWebhookPayload.findFirstOrThrow({ where: { eventId: receipt.id } });
+    expect(envelope.schemaVersion).toBe(2);
+    expect(envelope.ciphertext.length).toBeGreaterThan(OTA_WEBHOOK_MAX_BYTES);
+    expect(envelope.ciphertext.length).toBeLessThanOrEqual(OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES);
+    expect(receipt.payloadHash).toBe(digest(body));
+    expect(await counts(owner.accountId)).toEqual({ events: 1, jobs: 1 });
+    expect(await prisma.$queryRaw`
+      SELECT "direction", "inboundReceiptId", "inboundAccountId" FROM "ota_sync_jobs" WHERE "entityId" = ${receipt.id}
+    `).toEqual([{ direction: 'INBOUND', inboundReceiptId: receipt.id, inboundAccountId: owner.accountId }]);
+    const snapshot = app.get(OtaWebhookPayloadEncryptionService).decrypt(envelope, {
+      ...owner, eventId: receipt.id, payloadHash: receipt.payloadHash,
+    });
+    if (snapshot.schemaVersion !== 2 || snapshot.event.eventType !== 'NEW') throw new Error('Expected a V2 stay');
+    expect(snapshot.event.rooms).toEqual(rooms);
+    expect(snapshot.event).not.toHaveProperty('notes');
+    expect(snapshot.provenance.rooms).toHaveLength(rooms.length);
+    for (const evidence of snapshot.provenance.rooms) {
+      expect(evidence).toMatchObject({
+        externalRoomId, mapping: { id: roomMapping.id, roomTypeId: room.id },
+        ratePlan: { externalRatePlanId, mapping: { id: rateMapping.id, ratePlanId: ratePlan.id } },
+      });
+    }
+  });
+
+  it('enforces the versioned ciphertext byte limits in PostgreSQL', async () => {
+    const owner = await seed();
+    await deliver(JSON.stringify(event({ externalPropertyId: owner.externalPropertyId })), owner.accountId).expect(202);
+    const { eventId } = await prisma.otaWebhookPayload.findFirstOrThrow({ where: { accountId: owner.accountId } });
+    const rollback = new Error('Roll back ciphertext size probes');
+    for (const [version, limit] of [[1, OTA_WEBHOOK_MAX_BYTES], [2, OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES]]) {
+      await expect(prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`
+          UPDATE "ota_webhook_payloads" SET "schemaVersion" = ${version}, "ciphertext" = ${Buffer.alloc(limit)}
+          WHERE "eventId" = ${eventId}::uuid
+        `;
+        throw rollback;
+      })).rejects.toBe(rollback);
+      await expect(prisma.$executeRaw`
+        UPDATE "ota_webhook_payloads" SET "schemaVersion" = ${version}, "ciphertext" = ${Buffer.alloc(limit + 1)}
+        WHERE "eventId" = ${eventId}::uuid
+      `).rejects.toMatchObject({ code: 'P2010', meta: { code: '23514' } });
+    }
   });
 
   it('accepts a minimal CANCEL without stay data and rejects unsupported price semantics without partial writes', async () => {
@@ -489,7 +1255,11 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
     const { externalReservationId, externalEventId, eventType, ordering } = cancel;
     expect(app.get(OtaWebhookPayloadEncryptionService).decrypt(envelope, {
       ...account, eventId: receipt.id, payloadHash: receipt.payloadHash,
-    })).toEqual({ externalPropertyId, externalReservationId, externalEventId, eventType, ordering, schemaVersion: 1 });
+    })).toMatchObject({
+      schemaVersion: 2,
+      event: { externalPropertyId, externalReservationId, externalEventId, eventType, ordering, schemaVersion: 1 },
+      provenance: { rooms: [] },
+    });
 
     for (const pricing of [{ currency: 'USD' }, { totalAmount: '0.11' }, { priceBasis: 'tax-exclusive' }, { fees: '0.01' }]) {
       const body = JSON.stringify(event({ externalPropertyId, ...pricing }));
@@ -497,6 +1267,83 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
     }
     expect(await counts(account.accountId)).toEqual({ events: 1, jobs: 1 });
     expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(1);
+  });
+
+  it('records both missing mappings and an omitted rate plan without inventing provenance', async () => {
+    const account = await seed();
+    const fields = event({ externalPropertyId: account.externalPropertyId });
+    const body = JSON.stringify({
+      ...fields,
+      totalAmount: '0.24',
+      rooms: [fields.rooms[0], { ...fields.rooms[0], externalRoomId: 'unmapped-room', externalRatePlanId: 'unmapped-rate' }],
+    });
+    await deliver(body, account.accountId).expect(202);
+    const receipt = await prisma.otaWebhookEvent.findFirstOrThrow({ where: { accountId: account.accountId } });
+    const envelope = await prisma.otaWebhookPayload.findFirstOrThrow({ where: { eventId: receipt.id } });
+    const snapshot = app.get(OtaWebhookPayloadEncryptionService).decrypt(envelope, {
+      ...account, eventId: receipt.id, payloadHash: receipt.payloadHash,
+    });
+    expect(snapshot).toMatchObject({
+      schemaVersion: 2,
+      provenance: {
+        rooms: [
+          { externalRoomId: 'synthetic-room', identityRevision: '0', mapping: null, ratePlan: null },
+          { externalRoomId: 'unmapped-room', identityRevision: '0', mapping: null,
+            ratePlan: { externalRatePlanId: 'unmapped-rate', identityRevision: '0', mapping: null } },
+        ],
+      },
+    });
+  });
+
+  it('rejects client provenance without persisting a receipt, envelope, or job', async () => {
+    const account = await seed();
+    const fields = event({ externalPropertyId: account.externalPropertyId });
+    for (const body of [
+      { ...fields, provenance: { accountCredentialRevision: '7' } },
+      { ...fields, rooms: fields.rooms.map((room) => ({ ...room, provenance: { revision: '7' } })) },
+    ]) {
+      await deliver(JSON.stringify(body), account.accountId).expect(422, { code: 'OTA_WEBHOOK_MANUAL_REVIEW' });
+    }
+    expect(await counts(account.accountId)).toEqual({ events: 0, jobs: 0 });
+    expect(await prisma.otaWebhookPayload.count({ where: { accountId: account.accountId } })).toBe(0);
+  });
+
+  it('acknowledges authenticated V1 retries without upgrading the envelope or associating the old job', async () => {
+    const account = await seed();
+    const eventId = randomUUID();
+    const wire = {
+      eventType: 'CANCEL', externalEventId: eventId, externalReservationId: randomUUID(),
+      externalPropertyId: account.externalPropertyId,
+    } as const;
+    const expectedEvent = { ...wire, schemaVersion: 1 } as const;
+    const body = JSON.stringify(wire);
+    const { tenantId, propertyId, accountId } = account;
+    const payloadHash = digest(body);
+    const externalEventId = 'webhook:event:' + digest(JSON.stringify([mock.descriptor.adapterId, eventId]));
+    const receipt = await prisma.otaWebhookEvent.create({
+      data: {
+        tenantId, propertyId, accountId, externalEventId, payloadHash, eventType: 'RESERVATION_CANCEL',
+        status: 'QUEUED', signatureValid: true,
+      },
+    });
+    const encryption = app.get(OtaWebhookPayloadEncryptionService);
+    const context = { tenantId, propertyId, accountId, eventId: receipt.id, payloadHash };
+    const old = encryption.encrypt(expectedEvent, context, receipt.receivedAt);
+    const stored = await prisma.otaWebhookPayload.create({ data: { tenantId, propertyId, accountId, eventId: receipt.id, ...old } });
+    const job = await prisma.otaSyncJob.create({
+      data: {
+        tenantId, propertyId, accountId, direction: 'INBOUND', entityType: 'RESERVATION',
+        entityId: receipt.id, idempotencyKey: randomUUID(), payloadHash,
+      },
+    });
+
+    await deliver(body, accountId).expect(202);
+    await deliver(body + '\n', accountId).expect(409, { code: 'OTA_WEBHOOK_EVENT_CONFLICT' });
+    expect(await counts(accountId)).toEqual({ events: 1, jobs: 1 });
+    expect(await prisma.otaWebhookPayload.findMany({ where: { accountId } })).toEqual([stored]);
+    expect(encryption.decrypt(stored, context)).toEqual(expectedEvent);
+    expect(await prisma.$queryRaw`SELECT "inboundReceiptId" FROM "ota_sync_jobs" WHERE id = ${job.id}::uuid`)
+      .toEqual([{ inboundReceiptId: null }]);
   });
 
   it('rolls back the receipt when encryption or the database envelope insert fails', async () => {
@@ -634,12 +1481,18 @@ describe('Phase 8G.3 verified OTA webhooks (e2e)', () => {
       data: { tenantId, accountId, propertyId, direction: 'INBOUND', entityType: 'RESERVATION', entityId: receipt.id,
         idempotencyKey: 'ota-webhook:' + digest(JSON.stringify([accountId, storedId])), payloadHash },
     });
-    await deliver(body, accountId, '0'.repeat(64)).expect(401, { code: 'OTA_WEBHOOK_UNAUTHORIZED' });
-    await deliver(body, accountId).expect(202, { accepted: true });
-    await deliver(body + '\n', accountId).expect(409, { code: 'OTA_WEBHOOK_EVENT_CONFLICT' });
-    if (suffix) {
-      const newBody = JSON.stringify(event({ externalPropertyId: account.externalPropertyId, externalEventId: randomUUID() + suffix }));
-      await deliver(newBody, accountId).expect(400, { code: 'OTA_WEBHOOK_INVALID_EVENT' });
+    const legacyApp = await start(registry);
+    try {
+      await deliver(body, accountId, '0'.repeat(64), legacyApp).expect(401, { code: 'OTA_WEBHOOK_UNAUTHORIZED' });
+      await deliver(body, accountId, signature(body), legacyApp).expect(202, { accepted: true });
+      await deliver(body + '\n', accountId, signature(body + '\n'), legacyApp)
+        .expect(409, { code: 'OTA_WEBHOOK_EVENT_CONFLICT' });
+      if (suffix) {
+        const newBody = JSON.stringify(event({ externalPropertyId: account.externalPropertyId, externalEventId: randomUUID() + suffix }));
+        await deliver(newBody, accountId, signature(newBody), legacyApp).expect(400, { code: 'OTA_WEBHOOK_INVALID_EVENT' });
+      }
+    } finally {
+      await legacyApp.close();
     }
     expect(await counts(accountId)).toEqual({ events: 1, jobs: 1 });
     expect(await prisma.otaWebhookEvent.findUnique({ where: { id: receipt.id } })).toEqual(receipt);

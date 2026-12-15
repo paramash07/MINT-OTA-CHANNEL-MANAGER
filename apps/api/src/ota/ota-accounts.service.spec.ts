@@ -59,6 +59,7 @@ describe('OtaAccountsService', () => {
       },
       $transaction: jest.fn(async (callback: (tx: unknown) => unknown) =>
         callback({
+          $queryRaw: jest.fn().mockResolvedValue([{ id: 'property-1' }]),
           otaChannelAccount: {
             create: jest.fn().mockResolvedValue(created),
           },
@@ -239,6 +240,7 @@ describe('OtaAccountsService property-mapping side effects', () => {
       ...data,
     });
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: 'account-1' }]),
       $executeRaw: jest.fn().mockResolvedValue(1),
       otaChannelAccount: {
         create: jest.fn().mockResolvedValue(safeAccount()),

@@ -2,10 +2,11 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { readWebhookPayloadKeyring, WebhookPayloadKeyring } from '../config/webhook-payload-keyring';
-import { NormalizedWebhookEvent, normalizedWebhookEventSchema } from './adapters/core/normalized-webhook-event';
+import { normalizedWebhookEventSchema } from './adapters/core/normalized-webhook-event';
+import { OTA_WEBHOOK_V1_MAX_SNAPSHOT_BYTES, OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES } from './ota-webhook-limits';
+import { WebhookSnapshot, webhookSnapshotV2Schema } from './ota-webhook-snapshot';
 
 export const WEBHOOK_PAYLOAD_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_SNAPSHOT_BYTES = 256 * 1024;
 
 interface WebhookPayloadScope {
   tenantId: string;
@@ -37,11 +38,15 @@ export class OtaWebhookPayloadEncryptionService {
     );
   }
 
-  encrypt(event: NormalizedWebhookEvent, scope: WebhookPayloadScope, receivedAt: Date) {
+  encrypt(event: WebhookSnapshot, scope: WebhookPayloadScope, receivedAt: Date) {
     if (!this.keyring) throw new Error('OTA webhook payload encryption is unavailable');
-    const plaintext = Buffer.from(JSON.stringify(event), 'utf8');
+    const snapshot = event.schemaVersion === 2 ? webhookSnapshotV2Schema.safeParse(event) : undefined;
+    if (snapshot?.success === false || (snapshot && snapshot.data.provenance.propertyMapping.propertyId !== scope.propertyId)) {
+      throw new Error('OTA webhook payload is invalid or unauthenticated');
+    }
+    const plaintext = Buffer.from(JSON.stringify(snapshot?.data ?? event), 'utf8');
     try {
-      if (plaintext.length > MAX_SNAPSHOT_BYTES) throw new Error('OTA webhook snapshot is too large');
+      if (plaintext.length > this.snapshotByteLimit(event.schemaVersion)) throw new Error('OTA webhook snapshot is too large');
       const { currentVersion: keyVersion, keys } = this.keyring;
       const schemaVersion = event.schemaVersion;
       const expiresAt = new Date(receivedAt.getTime() + WEBHOOK_PAYLOAD_RETENTION_MS);
@@ -56,14 +61,15 @@ export class OtaWebhookPayloadEncryptionService {
   }
 
   /** For authorized future processing. No API endpoint exposes decrypted snapshots. */
-  decrypt(envelope: WebhookPayloadEnvelope, scope: WebhookPayloadScope): NormalizedWebhookEvent {
+  decrypt(envelope: WebhookPayloadEnvelope, scope: WebhookPayloadScope): WebhookSnapshot {
     const { schemaVersion, keyVersion, expiresAt, nonce, authTag, ciphertext } = envelope;
     const key = this.keyring?.keys.get(keyVersion);
     if (!key) throw new Error('OTA webhook payload key version is unavailable');
     if (expiresAt.getTime() <= Date.now()) throw new Error('OTA webhook payload has expired');
 
     try {
-      if (nonce.length !== 12 || authTag.length !== 16 || ciphertext.length < 1 || ciphertext.length > MAX_SNAPSHOT_BYTES) {
+      if (nonce.length !== 12 || authTag.length !== 16 || ciphertext.length < 1 ||
+          ciphertext.length > this.snapshotByteLimit(schemaVersion)) {
         throw new Error();
       }
       const decipher = createDecipheriv('aes-256-gcm', key, nonce);
@@ -75,8 +81,10 @@ export class OtaWebhookPayloadEncryptionService {
         const plaintext = Buffer.concat([first, last]);
         last.fill(0);
         try {
-          const event = normalizedWebhookEventSchema.parse(JSON.parse(plaintext.toString('utf8')));
-          if (event.schemaVersion !== schemaVersion) throw new Error();
+          const json: unknown = JSON.parse(plaintext.toString('utf8'));
+          const event = schemaVersion === 2 ? webhookSnapshotV2Schema.parse(json) : normalizedWebhookEventSchema.parse(json);
+          if (event.schemaVersion !== schemaVersion ||
+              (event.schemaVersion === 2 && event.provenance.propertyMapping.propertyId !== scope.propertyId)) throw new Error();
           return event;
         } finally {
           plaintext.fill(0);
@@ -87,6 +95,10 @@ export class OtaWebhookPayloadEncryptionService {
     } catch {
       throw new Error('OTA webhook payload is invalid or unauthenticated');
     }
+  }
+
+  private snapshotByteLimit(schemaVersion: number): number {
+    return schemaVersion === 2 ? OTA_WEBHOOK_V2_MAX_SNAPSHOT_BYTES : OTA_WEBHOOK_V1_MAX_SNAPSHOT_BYTES;
   }
 
   private aad(scope: WebhookPayloadScope, schemaVersion: number, keyVersion: number, expiresAt: Date): Buffer {

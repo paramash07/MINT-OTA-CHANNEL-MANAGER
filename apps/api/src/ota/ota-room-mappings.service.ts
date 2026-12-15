@@ -1,3 +1,4 @@
+import { lockOtaMappingScope, runOtaMappingTransaction } from './ota-mapping-transaction';
 import {
   ConflictException,
   ForbiddenException,
@@ -108,7 +109,8 @@ export class OtaRoomMappingsService {
       changed: boolean;
     };
     try {
-      result = await this.prisma.$transaction(async (tx) => {
+      result = await runOtaMappingTransaction(this.prisma, async (tx) => {
+        await lockOtaMappingScope(tx, { tenantId: tenant.tenantId, propertyId, accountId });
         const existing = await tx.otaRoomMapping.findUnique({
           where: {
             tenantId_accountId_roomTypeId: {
@@ -223,7 +225,8 @@ export class OtaRoomMappingsService {
     const account = await this.assertAccountAccess(tenant, propertyId, accountId);
     this.assertCanWriteMappings(tenant);
 
-    const result = await this.prisma.$transaction(async (tx) => {
+    const result = await runOtaMappingTransaction(this.prisma, async (tx) => {
+      await lockOtaMappingScope(tx, { tenantId: tenant.tenantId, propertyId, accountId });
       const existing = await tx.otaRoomMapping.findUnique({
         where: {
           tenantId_accountId_roomTypeId: {
