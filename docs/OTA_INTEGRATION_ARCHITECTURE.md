@@ -263,6 +263,21 @@ Direct SQL row changes and cascading actions use the same transactional ledger t
 
 The webhook E2E suite requires an explicit loopback `DATABASE_URL` for an isolated database named `mint_ota_stage2_<test-id>`. Use 8 to 32 lowercase hexadecimal digits for the test ID. The optional prefixes `fix_`, `lockfix_`, `mappingfix_`, and `test_` are accepted before the ID. The suite verifies `current_database()` before initializing the app and reports only the confirmed database name.
 
+### Phase 8G.4.2 Stage 3A synthetic inbound bootstrap
+
+`pnpm --filter @mint/api run worker:inbound:synthetic` starts the test-only entrypoint, verifies the isolated fixture, briefly initializes a separate Nest application context, and exits. The default invocation exits disabled before loading Prisma. Neither the API nor the outbound worker starts this process. The production build excludes the entrypoint and the synthetic worker module.
+
+Supply these settings directly in the process environment for a synthetic test run.
+
+- `NODE_ENV=test` and `MINT_OTA_INBOUND_MODE=synthetic`.
+- `MINT_OTA_INBOUND_DATABASE_URL` pointing to loopback with an explicit port and a database named `mint_ota_stage3_<test-id>`, where the ID is 8 to 32 lowercase hexadecimal digits. Use the matching `mint_ota_stage3_probe_<test-id>` PostgreSQL login. The URL accepts an optional `schema=public` parameter.
+- `MINT_OTA_INBOUND_FIXTURE_MARKER`, a 64-character lowercase hexadecimal token provisioned by the fixture, and `MINT_OTA_INBOUND_FIXTURE_SCOPES_JSON`, an array of 1 to 64 distinct `tenantId`, `propertyId`, `accountId` UUID tuples approved for that marker.
+- `MINT_OTA_INBOUND_PAYLOAD_KEY_VERSION` and `MINT_OTA_INBOUND_PAYLOAD_KEYS_JSON`, an isolated synthetic webhook payload keyring using the existing versioned key format.
+
+The fixture stores the marker digest and approved scopes in `mint_inbound_fixture.allowed_scopes`. It grants the probe role database `CONNECT`, fixture schema `USAGE`, and `SELECT` on that table. The worker reads the supported generated Prisma layout as data and passes only the required metadata and explicit URL to Prisma's library runtime. It skips the package wrappers and generated JavaScript, and supplies the snapshot schema's Prisma enums from the same data. An unsupported import graph fails before the runtime starts. The worker validates the database, role, marker and requested scopes in a read-only transaction before importing Nest and creating providers. It cannot provision or modify the fixture. Its context has PostgreSQL and the snapshot verifier without Redis, BullMQ, or OTA adapter registration. Stage 3A has no poller, claims, leases, or event processing.
+
+To include the PostgreSQL cases in `inbound-worker-bootstrap.e2e-spec.ts`, supply `MINT_OTA_STAGE3_TEST_ADMIN_DATABASE_URL` for a verified isolated Stage 3 database. Only the test fixture reads that URL. The worker receives the restricted probe credentials instead.
+
 ### Remaining Phase 8 work (proposed subphases)
 
 - **8F** — BullMQ outbound sync queues and workers (Redis job data limited to ids), triggers from inventory/rate changes, per-account serialization (BullMQ groups are a Pro feature; the open-source alternative must be chosen). 8F must satisfy the mandatory requirements below.

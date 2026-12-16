@@ -8,6 +8,7 @@
     "start:prod": "node dist/main",
     "worker:dev": "nest start --entryFile ota-worker --watch",
     "worker:prod": "node dist/ota-worker",
+    "worker:inbound:synthetic": "ts-node src/ota/inbound/testing/ota-inbound-synthetic-worker.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint \"src/**/*.ts\" \"test/**/*.ts\"",
     "test": "jest",
